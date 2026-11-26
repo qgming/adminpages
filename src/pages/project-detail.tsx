@@ -234,8 +234,8 @@ export function ProjectDetailPage() {
     <AdminShell>
       <div className="px-4 py-5 sm:px-6 sm:py-8">
         <div className="mx-auto max-w-6xl space-y-6 sm:space-y-8">
-          {/* 返回按钮独立一行 */}
-          <div>
+          {/* 顶部返回 + 面包屑标题 */}
+          <div className="flex flex-wrap items-center gap-3">
             <Button
               variant="outline"
               size="icon"
@@ -245,6 +245,16 @@ export function ProjectDetailPage() {
             >
               <ArrowLeft className="h-4 w-4" />
             </Button>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="truncate text-2xl font-bold tracking-tight sm:text-3xl">
+                  {project ? project.name : projectId}
+                </h1>
+                <Badge variant="secondary" className="font-mono text-xs">
+                  /{projectId}
+                </Badge>
+              </div>
+            </div>
           </div>
 
           {/* 项目信息卡片（可编辑名称与 ID）；project 还没加载时不渲染 */}

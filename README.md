@@ -10,6 +10,7 @@
 
 <p align="center">
   <img alt="Version" src="https://img.shields.io/badge/Version-1.1.0-10b981" />
+  <img alt="License" src="https://img.shields.io/badge/License-MIT-3b82f6" />
   <img alt="React" src="https://img.shields.io/badge/React-19-149eca?logo=react&logoColor=white" />
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-6-3178c6?logo=typescript&logoColor=white" />
   <img alt="Vite" src="https://img.shields.io/badge/Vite-8-646cff?logo=vite&logoColor=white" />
@@ -359,4 +360,11 @@ file:<projectId>:<filename>  → 文件内容（metadata 记录 size / updatedAt
 
 - **安全加固**：登录态由 `localStorage` 明文改为 `HttpOnly` + `SameSite=Strict` HMAC-SHA256 签名会话 Cookie（写操作附带 `X-Requested-With` CSRF 防护，保留 `Bearer` 兼容）；密码哈希升级为 PBKDF2-HMAC-SHA256 加盐（旧 SHA-256 自动无感升级）；托管 `.html` 强制沙箱 CSP 与 `Referrer-Policy: no-referrer` 隔离同源风险；新增基于 Cache API 的 IP 登录防爆破限流。
 - **Cloudflare 免费额度与性能优化**：公开读取接入 `caches.default` 边缘缓存、`ETag`/`304` 与 `HEAD` 支持，写操作自动异步清理缓存；项目/文件改用 KV `metadata` 消除 N+1 读取；补全全量 `cursor` 分页与并发限流；公开 CORS 支持扩展至 `.json` 与 `.md`。
-- **功能与体验升级**：新增后台直读 KV 源文件接口、HTML 沙箱实时预览、编辑态文件重命名、`Ctrl+S`/`Cmd+S` 快捷保存、未保存离开确认、本地文件导入与拖拽上传、文件名搜索/类型筛选、一键复制完整 URL、文件大小与更新时间展示、首页与编辑器渲染优化及首屏防深浅色闪白。
+- **功能与体验升级**：新增后台直读源文件接口、HTML 沙箱实时预览、编辑态文件重命名、`Ctrl+S`/`Cmd+S` 快捷保存、未保存离开确认、本地文件导入与拖拽上传、项目与文件名搜索/类型筛选、骨架屏加载态、一键复制完整 URL、文件大小与更新时间展示、首页与编辑器视觉与渲染优化及首屏防深浅色闪白。
+- **技术栈与工程**：依赖升级至 React 19.3、Vite 8.4（配置 Rolldown 分包）、Tailwind CSS 4.3、lucide-react 1.x、tailwind-merge 3.x、`@cloudflare/workers-types` 5.x 与 Wrangler 4.168；补充 MIT 开源协议（Copyright © 2026 qgming）。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源，Copyright (c) 2026 qgming。

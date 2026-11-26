@@ -5,8 +5,9 @@
 // - 仅图标 + tooltip；激活态高亮 primary
 import type { ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { FolderKanban, Settings } from 'lucide-react'
+import { FolderKanban, Home, Settings } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
+import { ThemeToggle } from '@/components/theme-toggle'
 import { cn } from '@/lib/utils'
 
 interface NavItem {
@@ -18,6 +19,7 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
+  { to: '/', label: '首页', icon: Home, match: 'exact' },
   { to: '/admin', label: '项目', icon: FolderKanban, match: 'prefix' },
   { to: '/admin/settings', label: '设置', icon: Settings, match: 'exact' },
 ]
@@ -88,9 +90,9 @@ function FloatingNav() {
             aria-label={item.label}
             aria-current={active ? 'page' : undefined}
             className={cn(
-              'flex h-11 w-11 items-center justify-center rounded-xl transition-colors',
+              'flex h-11 w-11 items-center justify-center rounded-xl transition-all duration-150',
               active
-                ? 'bg-primary/15 text-primary'
+                ? 'bg-primary/15 text-primary shadow-xs ring-1 ring-primary/20'
                 : 'text-muted-foreground hover:bg-muted hover:text-foreground',
             )}
           >
@@ -98,6 +100,13 @@ function FloatingNav() {
           </Link>
         )
       })}
+      <div
+        aria-hidden="true"
+        className="mx-0.5 my-2 w-px bg-border md:mx-2 md:my-0.5 md:h-px md:w-auto"
+      />
+      <div className="flex h-11 w-11 items-center justify-center">
+        <ThemeToggle />
+      </div>
     </nav>
   )
 }

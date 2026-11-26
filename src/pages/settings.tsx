@@ -8,11 +8,11 @@ import {
   Eye,
   EyeOff,
   Loader2,
-  Github,
   LogOut,
   Info,
   ShieldAlert,
 } from 'lucide-react'
+import { GithubIcon } from '@/components/github-icon'
 import { AdminShell } from '@/components/admin-shell'
 import { BackupRestoreCard } from '@/components/export-import-bar'
 import { useAuth } from '@/components/auth-context'
@@ -157,9 +157,13 @@ function VersionInfoCard() {
           <span className="text-muted-foreground">版本号</span>
           <span className="font-mono text-xs">v{APP_VERSION}</span>
         </div>
+        <div className="flex items-center justify-between text-sm">
+          <span className="text-muted-foreground">开源协议</span>
+          <span className="font-mono text-xs">MIT · qgming</span>
+        </div>
         <Button variant="outline" className="w-full" asChild>
           <a href={REPO_URL} target="_blank" rel="noreferrer">
-            <Github className="mr-2 h-4 w-4" />
+            <GithubIcon className="mr-2 h-4 w-4" />
             GitHub 仓库
           </a>
         </Button>

@@ -113,14 +113,25 @@ export function FileList({
 
   if (loading) {
     return (
-      <div className="rounded-xl border border-dashed bg-muted/30 py-10 text-center text-sm text-muted-foreground">
-        加载中…
+      <div className="space-y-2.5" aria-busy="true">
+        {Array.from({ length: 3 }).map((_, idx) => (
+          <div
+            key={idx}
+            className="flex items-center justify-between gap-4 rounded-xl border bg-card px-4 py-3"
+          >
+            <div className="flex flex-1 items-center gap-3">
+              <div className="h-5 w-12 animate-pulse rounded-full bg-muted" />
+              <div className="h-4 w-40 animate-pulse rounded bg-muted" />
+            </div>
+            <div className="h-4 w-24 animate-pulse rounded bg-muted" />
+          </div>
+        ))}
       </div>
     )
   }
   if (items.length === 0) {
     return (
-      <div className="rounded-xl border border-dashed bg-muted/30 py-10 text-center text-sm text-muted-foreground">
+      <div className="rounded-xl border border-dashed bg-muted/30 py-12 text-center text-sm text-muted-foreground">
         {emptyText}
       </div>
     )

@@ -3,11 +3,20 @@
 // 移动：纵向布局（顶部来源卡 -> 中心服务 -> 底部 URL 卡），卡片更小
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Settings, FileJson, FileText, FileCode, Github } from 'lucide-react'
+import {
+  ArrowRight,
+  FileJson,
+  FileText,
+  FileCode,
+  ShieldCheck,
+  Zap,
+  Globe,
+} from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ThemeToggle } from '@/components/theme-toggle'
 import { Logo } from '@/components/logo'
+import { GithubIcon } from '@/components/github-icon'
 
 // 大标题文案（用打字机逐字循环显示）
 const HERO_TITLE = '菟丝 · 动态文件托管'
@@ -213,14 +222,28 @@ export function HomePage() {
   const G = useMemo(() => computeGeometry(L), [L])
 
   return (
-    <div className="min-h-dvh bg-background">
-      <header className="border-b">
+    <div className="relative flex min-h-dvh flex-col overflow-x-clip bg-background bg-hero-grid">
+      {/* 顶部柔和径向高光 */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 h-[420px] bg-[radial-gradient(ellipse_60%_50%_at_50%_0%,oklch(0.626_0.18_142_/_12%),transparent_70%)] dark:bg-[radial-gradient(ellipse_60%_50%_at_50%_0%,oklch(0.72_0.18_142_/_14%),transparent_70%)]"
+      />
+
+      <header className="sticky top-0 z-30 border-b border-border/60 bg-background/80 backdrop-blur-md">
         <div className="container flex h-14 items-center justify-between">
-          <div className="flex items-center gap-2 text-primary">
-            <Logo size={20} />
-            <span className="font-semibold text-foreground">菟丝</span>
-          </div>
-          <div className="flex items-center gap-2">
+          <Link
+            to="/"
+            className="flex items-center gap-2.5 text-primary transition-opacity hover:opacity-85"
+          >
+            <Logo size={22} />
+            <span className="font-semibold tracking-tight text-foreground">
+              菟丝
+            </span>
+            <span className="hidden rounded-full border border-border/80 bg-card/80 px-2 py-0.5 font-mono text-[10px] font-medium text-muted-foreground sm:inline-block">
+              Tusi
+            </span>
+          </Link>
+          <div className="flex items-center gap-1.5">
             <Button
               variant="ghost"
               size="icon"
@@ -233,29 +256,47 @@ export function HomePage() {
                 target="_blank"
                 rel="noreferrer"
               >
-                <Github className="h-4 w-4" />
+                <GithubIcon className="h-4 w-4" />
               </a>
             </Button>
             <ThemeToggle />
-            <Button asChild>
+            <Button asChild size="sm" className="ml-1 gap-1.5">
               <Link to="/admin">
-                <Settings className="h-4 w-4 sm:mr-2" />
-                <span className="hidden sm:inline">管理后台</span>
+                <span>进入后台</span>
+                <ArrowRight className="h-3.5 w-3.5" />
               </Link>
             </Button>
           </div>
         </div>
       </header>
 
-      <main className="container pb-10 pt-10 sm:pb-12 sm:pt-24">
+      <main className="container relative flex-1 pb-12 pt-10 sm:pb-16 sm:pt-20">
         <div className="mx-auto max-w-5xl space-y-12 sm:space-y-16">
           {/* 大标题 + 亮点句
               min-h-[1em] 防止打字机清空瞬间标题高度塌缩、下方内容抖动 */}
-          <div className="space-y-4 text-center">
+          <div className="space-y-5 text-center">
+            <div className="inline-flex items-center gap-2 rounded-full border border-primary/20 bg-primary/5 px-3.5 py-1 text-xs font-medium text-primary">
+              <span className="h-1.5 w-1.5 rounded-full bg-primary" />
+              Cloudflare Pages + Workers KV 免费边缘托管
+            </div>
             <HeroTypewriterTitle />
             <p className="mx-auto max-w-2xl text-base text-muted-foreground sm:text-lg">
-              让每一份 JSON / Markdown / HTML 都拥有自己的地址。
+              让每一份 JSON / Markdown / HTML 都拥有稳定、快速的公开 URL。
             </p>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1 text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5 rounded-full border bg-card/90 px-3 py-1 shadow-xs">
+                <Zap className="h-3.5 w-3.5 text-primary" />
+                边缘缓存与 ETag 304
+              </span>
+              <span className="inline-flex items-center gap-1.5 rounded-full border bg-card/90 px-3 py-1 shadow-xs">
+                <ShieldCheck className="h-3.5 w-3.5 text-primary" />
+                HttpOnly 会话 + HTML 沙箱隔离
+              </span>
+              <span className="inline-flex items-center gap-1.5 rounded-full border bg-card/90 px-3 py-1 shadow-xs">
+                <Globe className="h-3.5 w-3.5 text-primary" />
+                JSON / MD 默认跨域直读
+              </span>
+            </div>
           </div>
 
           {/* 数据流舞台：根据屏幕宽度切换水平 / 纵向布局 */}
@@ -267,7 +308,7 @@ export function HomePage() {
             {FLOW_ROWS.map(({ label, icon: Icon }, i) => (
               <div
                 key={`S-${label}`}
-                className="absolute flex flex-col items-center justify-center gap-2 rounded-2xl bg-card text-card-foreground shadow-sm ring-1 ring-foreground/10"
+                className="absolute flex flex-col items-center justify-center gap-2 rounded-2xl bg-card/95 text-card-foreground shadow-sm ring-1 ring-foreground/10 backdrop-blur transition-transform duration-200 hover:-translate-y-0.5 hover:ring-primary/40"
                 style={{
                   left: G.sourcePos[i].x,
                   top: G.sourcePos[i].y,
@@ -287,7 +328,7 @@ export function HomePage() {
             {FLOW_ROWS.map(({ label, urlPrefix, urlFile }, i) => (
               <div
                 key={`T-${label}`}
-                className="absolute flex flex-col items-center justify-center gap-1 rounded-2xl bg-card px-2 text-card-foreground shadow-sm ring-1 ring-foreground/10"
+                className="absolute flex flex-col items-center justify-center gap-1 rounded-2xl bg-card/95 px-2 text-card-foreground shadow-sm ring-1 ring-foreground/10 backdrop-blur transition-transform duration-200 hover:-translate-y-0.5 hover:ring-primary/40"
                 style={{
                   left: G.targetPos[i].x,
                   top: G.targetPos[i].y,
@@ -302,7 +343,7 @@ export function HomePage() {
 
             {/* 中心圆：菟丝边缘服务（仅显示 Logo） */}
             <div
-              className="absolute flex items-center justify-center rounded-full bg-card text-primary shadow-md ring-1 ring-foreground/10"
+              className="absolute flex items-center justify-center rounded-full bg-card text-primary shadow-md ring-1 ring-primary/25 dark:ring-primary/35"
               style={{
                 left: G.cx - G.r,
                 top: G.cy - G.r,
@@ -414,6 +455,21 @@ export function HomePage() {
           </div>
         </div>
       </main>
+
+      <footer className="relative border-t border-border/60 bg-background/60 py-5 backdrop-blur-sm">
+        <div className="container flex flex-col items-center justify-between gap-2 text-xs text-muted-foreground sm:flex-row">
+          <span>© 2026 qgming · MIT License</span>
+          <a
+            href="https://github.com/qgming/adminpages"
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground"
+          >
+            <GithubIcon className="h-3.5 w-3.5" />
+            <span>qgming/adminpages</span>
+          </a>
+        </div>
+      </footer>
     </div>
   )
 }

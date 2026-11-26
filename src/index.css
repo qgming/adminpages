@@ -129,10 +129,20 @@
   }
   html {
     font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    color-scheme: light;
+  }
+  html.dark {
+    color-scheme: dark;
   }
   body {
-    @apply bg-background text-foreground;
+    @apply bg-background text-foreground antialiased selection:bg-primary/20 selection:text-foreground;
     margin: 0;
+  }
+  /* 细腻自定义滚动条 */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: oklch(0.6 0 0 / 28%) transparent;
   }
   /* Tailwind v4 默认 .container 不再自动加水平内边距与居中。
      这里补回 v3 的常用行为：居中 + 响应式左右间距。 */
@@ -150,6 +160,21 @@
       padding-inline: 2rem;
     }
   }
+}
+
+/* 首页轻盈点阵底纹（极克制，保留清晰卡片层次） */
+.bg-hero-grid {
+  background-image: radial-gradient(
+    oklch(0.5 0 0 / 12%) 1px,
+    transparent 1px
+  );
+  background-size: 24px 24px;
+}
+.dark .bg-hero-grid {
+  background-image: radial-gradient(
+    oklch(1 0 0 / 9%) 1px,
+    transparent 1px
+  );
 }
 
 /* Markdown 预览基础样式：替代 @tailwindcss/typography，避免额外依赖
