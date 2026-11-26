@@ -7,6 +7,7 @@ import { Loader2, AlertTriangle, FolderKanban } from 'lucide-react'
 import { toast } from 'sonner'
 import type { Project } from '@/types'
 import { updateProject, UnauthorizedError } from '@/api'
+import { validateProjectId } from '@/lib/project-id'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -44,6 +45,7 @@ export function ProjectInfoCard({
       </CardHeader>
       <CardContent>
         <ProjectEditForm
+          key={project.id}
           project={project}
           onSaved={onProjectUpdated}
           onUnauthorized={onUnauthorized}
@@ -67,10 +69,11 @@ function ProjectEditForm({ project, onSaved, onUnauthorized }: FormProps) {
   const [confirmIdChangeOpen, setConfirmIdChangeOpen] = useState(false)
 
   const nameTrimmed = name.trim()
-  const idTrimmed = id.trim()
+  const idTrimmed = id.trim().toLowerCase()
   const nameChanged = nameTrimmed !== project.name
   const idChanged = idTrimmed !== project.id
-  const idValid = /^[a-z0-9][a-z0-9_-]{0,31}$/.test(idTrimmed)
+  const idError = idTrimmed.length > 0 ? validateProjectId(idTrimmed) : '请输入项目 ID'
+  const idValid = idError === null
   const nameValid = nameTrimmed.length > 0 && nameTrimmed.length <= 32
   const canSubmit =
     !submitting && (nameChanged || idChanged) && idValid && nameValid
@@ -84,10 +87,8 @@ function ProjectEditForm({ project, onSaved, onUnauthorized }: FormProps) {
       })
       toast.success(idChanged ? '已更新项目，URL 已变更' : '已更新项目')
       onSaved(updated)
-      // 改 ID 时同步本地输入框（防止 props 更新前显示旧值）
       setName(updated.name)
       setId(updated.id)
-      // 改 ID 时替换路由路径
       if (idChanged) {
         navigate(`/admin/p/${encodeURIComponent(updated.id)}`, {
           replace: true,
@@ -137,12 +138,16 @@ function ProjectEditForm({ project, onSaved, onUnauthorized }: FormProps) {
           <Input
             id="project-id"
             value={id}
-            onChange={(e) => setId(e.target.value)}
+            onChange={(e) => setId(e.target.value.toLowerCase())}
             placeholder="小写字母/数字/下划线/连字符"
             maxLength={32}
+            aria-invalid={idChanged && !idValid}
             className="font-mono"
           />
-          {idChanged && (
+          {idChanged && idError && (
+            <p className="text-xs text-destructive">{idError}</p>
+          )}
+          {idChanged && idValid && (
             <p className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-500">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>

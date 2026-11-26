@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <img alt="Version" src="https://img.shields.io/badge/Version-1.1.0-10b981" />
   <img alt="React" src="https://img.shields.io/badge/React-19-149eca?logo=react&logoColor=white" />
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-6-3178c6?logo=typescript&logoColor=white" />
   <img alt="Vite" src="https://img.shields.io/badge/Vite-8-646cff?logo=vite&logoColor=white" />
@@ -35,12 +36,12 @@
 ## 功能
 
 - 管理后台入口：`/admin`
-- 公开文件读取：`/<projectId>/<filename>`
-- 支持 JSON、Markdown、HTML 三种文件类型
-- JSON 文件默认允许跨域读取
-- JSON 保存时自动校验并格式化
-- 一键导出 / 导入全部数据，便于备份和迁移
-- 首次访问后台时设置管理员密码，SHA-256 哈希存于 KV
+- 公开文件读取：`/<projectId>/<filename>`（支持 `GET` / `HEAD`，内置 Cloudflare 边缘缓存与 `ETag`/`304` 协商，修改后自动清理缓存）
+- 支持 JSON、Markdown、HTML 三种文件类型（内置代码编辑、Markdown / HTML 沙箱实时预览、本地文件导入与拖拽）
+- 项目级 CORS 开关默认允许 `.json` 与 `.md` 文件跨域读取；`.html` 自动附加沙箱 CSP 隔离同源风险
+- JSON 保存时自动校验并格式化；支持文件重命名、按名搜索、按类型筛选与一键复制完整 URL
+- 一键导出 / 导入全部数据（位于设置页），便于备份和迁移
+- 首次访问后台时设置管理员密码，使用 PBKDF2-HMAC-SHA256 加盐哈希存于 KV；登录态采用 `HttpOnly` + `SameSite=Strict` 签名会话 Cookie（7 天有效期），同时兼容 `Authorization: Bearer` 供脚本调用
 - 可选用 `ADMIN_TOKEN` Secret 覆盖首次设置密码模式
 
 ## 技术栈
@@ -153,7 +154,8 @@ https://<your-domain>/admin
 ### 设置密码后无法登录
 
 - 确认密码长度 ≥ 8 位
-- 浏览器禁用了 `localStorage`（无痕模式或某些隐私插件）会导致登录态无法保存
+- 浏览器禁用了同源 Cookie 会导致登录会话无法保持
+- 同一 IP 5 分钟内连续输错密码 5 次会触发临时限流（返回 `429`），请稍后再试
 - 如果你后来设置了 `ADMIN_TOKEN` Secret，**它会覆盖**你在网页里设的密码，请用 Secret 的值登录
 
 ### 公开 URL 返回 404
@@ -185,7 +187,7 @@ npx wrangler pages deploy dist --project-name=tusi
 
 ## 🔐 后台密码
 
-默认模式无需在部署前配置密码：首次访问 `/admin` 设置密码，SHA-256 哈希写入 KV。登录态保存在浏览器 `localStorage`，7 天后自动过期。
+默认模式无需在部署前配置密码：首次访问 `/admin` 设置密码，以 PBKDF2-HMAC-SHA256 加盐哈希写入 KV（旧版 SHA-256 哈希会在首次成功登录后自动无感升级）。登录态以 `HttpOnly` + `SameSite=Strict` 签名 Cookie 保存在 `/admin-api` 路径下，7 天后自动过期；写操作同时校验 `X-Requested-With` 请求头防范 CSRF。自动化脚本也可继续通过 `Authorization: Bearer <密码>` 访问管理接口。
 
 如需固定密码（例如多人协作或自动化），可在 Pages 项目中添加 Secret：
 
@@ -195,7 +197,7 @@ Variable name: ADMIN_TOKEN
 Value: 一串高强度密码
 ```
 
-设置 `ADMIN_TOKEN` 后，系统优先使用该 Secret，忽略 KV 中的首次设置密码。
+设置 `ADMIN_TOKEN` 后，系统优先使用该 Secret，忽略 KV 中的首次设置密码，且设置页中的在线修改密码表单会自动禁用。
 
 ---
 
@@ -220,7 +222,7 @@ Value: 一串高强度密码
 
 ## 💾 数据备份
 
-后台首页右上角有 **导出** / **导入** 按钮。
+在后台 **设置** 页（`/admin/settings`）提供 **备份与恢复** 卡片。
 
 **导出**：把全部项目和文件下载为 JSON 备份，文件名形如 `tusi-backup-2026-05-23.json`。
 
@@ -228,9 +230,9 @@ Value: 一串高强度密码
 
 | 模式              | 行为                                           |
 | ----------------- | ---------------------------------------------- |
-| 合并·跳过         | 同 ID 项目保持原样，仅导入新项目               |
-| 合并·覆盖（推荐） | 同 ID 项目用备份内容覆盖，未在备份中的项目保留 |
-| 替换              | 清空全部后导入（管理员密码保留）⚠ **不可恢复** |
+| 合并·跳过         | 同 ID 项目保持原样，仅导入新项目                               |
+| 合并·覆盖（推荐） | 同 ID 项目用备份内容覆盖并清理旧残留文件，未在备份中的项目保留 |
+| 替换              | 清空全部后导入（管理员密码保留）⚠ **不可恢复**                 |
 
 > 替换模式会弹出二次确认。导入过程中无效项目/文件会被跳过并在结果中列出，不影响其他数据。
 
@@ -269,28 +271,32 @@ npm run pages:dev
 
 ## API
 
-| 方法     | 路径                              | 鉴权 | 说明                     |
-| -------- | --------------------------------- | ---- | ------------------------ |
-| `GET`    | `/<projectId>/<filename>`         | 否   | 公开读取文件             |
-| `GET`    | `/admin-api/auth-status`          | 否   | 查询是否需要首次设置密码 |
-| `POST`   | `/admin-api/setup`                | 否   | 首次设置管理员密码       |
-| `POST`   | `/admin-api/change-password`      | 是   | 修改管理员密码           |
-| `GET`    | `/admin-api/projects`             | 是   | 获取项目列表             |
-| `POST`   | `/admin-api/projects`             | 是   | 创建项目                 |
-| `PUT`    | `/admin-api/projects/<id>`        | 是   | 修改项目名或项目 ID      |
-| `DELETE` | `/admin-api/projects/<id>`        | 是   | 删除项目及其文件         |
-| `GET`    | `/admin-api/files/<id>`           | 是   | 获取项目文件列表         |
-| `POST`   | `/admin-api/files/<id>`           | 是   | 保存文件                 |
-| `DELETE` | `/admin-api/files/<id>`           | 是   | 删除文件                 |
-| `GET`    | `/admin-api/export`               | 是   | 导出全部项目和文件快照   |
-| `POST`   | `/admin-api/import`               | 是   | 导入数据快照（三种模式） |
+| 方法       | 路径                                | 鉴权 | 说明                                       |
+| ---------- | ----------------------------------- | ---- | ------------------------------------------ |
+| `GET/HEAD` | `/<projectId>/<filename>`           | 否   | 公开读取文件（支持边缘缓存与 `ETag`/`304`） |
+| `GET`      | `/admin-api/auth-status`            | 否   | 查询初始化、登录态与环境变量托管状态       |
+| `POST`     | `/admin-api/setup`                  | 否   | 首次设置管理员密码并签发会话 Cookie        |
+| `POST`     | `/admin-api/login`                  | 否   | 校验密码并签发会话 Cookie（含防爆破限流）  |
+| `POST`     | `/admin-api/logout`                 | 否   | 清除会话 Cookie                            |
+| `POST`     | `/admin-api/change-password`        | 是   | 修改管理员密码并刷新会话 Cookie            |
+| `GET`      | `/admin-api/projects`               | 是   | 获取项目列表（基于 KV metadata，无 N+1）   |
+| `POST`     | `/admin-api/projects`               | 是   | 创建项目                                   |
+| `PUT`      | `/admin-api/projects/<id>`          | 是   | 修改项目名或项目 ID                        |
+| `DELETE`   | `/admin-api/projects/<id>`          | 是   | 删除项目及其文件                           |
+| `GET`      | `/admin-api/files/<id>`             | 是   | 获取项目文件列表（含大小与更新时间）       |
+| `GET`      | `/admin-api/files/<id>/<filename>`  | 是   | 直读 KV 最新文件内容（绕开公开缓存）       |
+| `POST`     | `/admin-api/files/<id>`             | 是   | 保存文件（支持 `renameFrom` 重命名）       |
+| `DELETE`   | `/admin-api/files/<id>`             | 是   | 删除文件                                   |
+| `GET`      | `/admin-api/export`                 | 是   | 导出全部项目和文件快照                     |
+| `POST`     | `/admin-api/import`                 | 是   | 导入数据快照（三种模式）                   |
 
 保存文件请求示例：
 
 ```json
 {
   "filename": "config.json",
-  "content": "{\"enabled\": true}"
+  "content": "{\"enabled\": true}",
+  "renameFrom": "old-config.json"
 }
 ```
 
@@ -299,9 +305,9 @@ npm run pages:dev
 ## KV 数据结构
 
 ```txt
-settings:admin_token_sha256  → 管理员密码 SHA-256 哈希
-proj:<projectId>             → {"id":"blog","name":"博客","createdAt":...}
-file:<projectId>:<filename>  → 文件内容
+settings:admin_token_sha256  → 管理员密码 PBKDF2-HMAC-SHA256 哈希（兼容旧版 SHA-256 并自动升级）
+proj:<projectId>             → {"id":"blog","name":"博客","createdAt":...}（同时写入 KV metadata）
+file:<projectId>:<filename>  → 文件内容（metadata 记录 size / updatedAt / etag）
 ```
 
 删除项目时会分页清理该项目下所有 `file:<projectId>:` 前缀的文件。
@@ -314,14 +320,16 @@ file:<projectId>:<filename>  → 文件内容
 .
 ├── functions/                          # Cloudflare Pages Functions
 │   ├── admin-api/[[route]].ts          # 管理 API
-│   ├── [projectId]/[filename].ts       # 公开文件读取
+│   ├── [projectId]/[filename].ts       # 公开文件读取（含边缘缓存与 ETag）
 │   ├── _types.ts
 │   └── _utils.ts
 ├── public/
 │   ├── _routes.json                    # Pages Functions 路由分流
+│   ├── icon-mark.svg
 │   └── logo.svg
 ├── src/
-│   ├── components/
+│   ├── components/                     # 编辑器、预览、统一鉴权与 UI 组件
+│   ├── lib/                            # 项目 ID 校验等共享工具
 │   ├── pages/
 │   ├── api.ts
 │   └── main.tsx
@@ -332,9 +340,23 @@ file:<projectId>:<filename>  → 文件内容
 
 ## 安全说明
 
-- 管理员密码至少 8 位
+- 管理员密码至少 8 位，KV 中采用 PBKDF2-HMAC-SHA256 加盐存储，登录校验使用常量时间比对
+- 管理会话通过 `HttpOnly` + `SameSite=Strict` + `Path=/admin-api` 签名 Cookie 维护，不在浏览器 `localStorage` 保存明文密码
+- 托管的 `.html` 文件下发 `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-modals` 与 `Referrer-Policy: no-referrer`，与管理后台同源隔离
+- 登录接口内置基于 Cloudflare Cache API 的 IP 限流（5 分钟内失败 5 次触发 `429`）
+- 单文件最大限制为 10 MiB（超限返回 `413`）
 - `ADMIN_TOKEN` 可选，建议作为 Secret 保存
 - 公开读取接口无需鉴权，避免存放私密文件
 - 项目 ID 仅允许小写字母、数字、下划线、连字符
 - 文件名主体仅允许字母、数字、下划线、连字符
 - 首次部署后请尽快打开 `/admin` 设置密码
+
+---
+
+## 更新日志
+
+### v1.1.0
+
+- **安全加固**：登录态由 `localStorage` 明文改为 `HttpOnly` + `SameSite=Strict` HMAC-SHA256 签名会话 Cookie（写操作附带 `X-Requested-With` CSRF 防护，保留 `Bearer` 兼容）；密码哈希升级为 PBKDF2-HMAC-SHA256 加盐（旧 SHA-256 自动无感升级）；托管 `.html` 强制沙箱 CSP 与 `Referrer-Policy: no-referrer` 隔离同源风险；新增基于 Cache API 的 IP 登录防爆破限流。
+- **Cloudflare 免费额度与性能优化**：公开读取接入 `caches.default` 边缘缓存、`ETag`/`304` 与 `HEAD` 支持，写操作自动异步清理缓存；项目/文件改用 KV `metadata` 消除 N+1 读取；补全全量 `cursor` 分页与并发限流；公开 CORS 支持扩展至 `.json` 与 `.md`。
+- **功能与体验升级**：新增后台直读 KV 源文件接口、HTML 沙箱实时预览、编辑态文件重命名、`Ctrl+S`/`Cmd+S` 快捷保存、未保存离开确认、本地文件导入与拖拽上传、文件名搜索/类型筛选、一键复制完整 URL、文件大小与更新时间展示、首页与编辑器渲染优化及首屏防深浅色闪白。

@@ -1,10 +1,30 @@
 // 新建 / 编辑文件表单：选择类型、填写文件名和内容
-// 使用 CodeMirror 6 提供语法高亮 / 行号 / 自动缩进
-// Markdown 类型在桌面端启用分屏预览，移动端用 Tab 切换
-import { lazy, Suspense, useState } from 'react'
-import { Save, X, FilePlus2, FileEdit, Eye, EyeOff, Wand2 } from 'lucide-react'
-import type { FileItem, FileExt } from '@/types'
+// - CodeMirror 6 语法高亮 / 行号 / 代码折叠
+// - Markdown 与 HTML 均支持桌面分屏 / 移动端 Tab 实时预览（按 matchMedia 单实例挂载）
+// - 支持 Ctrl+S/Cmd+S 保存、未保存变更保护、编辑态重命名、本地文件导入/拖拽
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useRef,
+  useState,
+} from 'react'
+import {
+  Save,
+  X,
+  FilePlus2,
+  FileEdit,
+  Eye,
+  EyeOff,
+  Wand2,
+  Upload,
+} from 'lucide-react'
+import { toast } from 'sonner'
+import type { FileItem, FileExt, SaveFileRequest } from '@/types'
 import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -23,7 +43,7 @@ import {
 } from '@/components/ui/card'
 import { cn } from '@/lib/utils'
 
-// 懒加载 CodeMirror 与预览，避免首屏拉胖 bundle
+// 懒加载 CodeMirror 与 Markdown 预览，避免首屏拉胖 bundle
 const CodeEditor = lazy(() =>
   import('@/components/code-editor').then((m) => ({ default: m.CodeEditor })),
 )
@@ -37,8 +57,11 @@ interface Props {
   // 编辑模式：传入需编辑的文件 + 当前内容；新建模式：传 null
   editing: { item: FileItem; content: string } | null
   saving: boolean
-  onSave: (req: { filename: string; content: string }) => void
+  // 用于保存新建文件成功后重置表单
+  resetSeed?: number
+  onSave: (req: SaveFileRequest) => void
   onCancel: () => void
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 const BASENAME_RE = /^[a-zA-Z0-9_-]{1,64}$/
@@ -51,8 +74,50 @@ function splitFilename(filename: string): { basename: string; ext: FileExt } {
   return { basename: match[1], ext: match[2] as FileExt }
 }
 
-export function FileEditor({ editing, saving, onSave, onCancel }: Props) {
-  const formKey = editing?.item.filename ?? 'new'
+function parseLocalFilename(name: string): {
+  basename: string
+  ext: FileExt
+} | null {
+  const dot = name.lastIndexOf('.')
+  if (dot <= 0) return null
+  const rawExt = name.slice(dot + 1).toLowerCase()
+  if (rawExt !== 'json' && rawExt !== 'md' && rawExt !== 'html') return null
+  const cleaned = name
+    .slice(0, dot)
+    .replace(/[^a-zA-Z0-9_-]/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+  return { basename: cleaned, ext: rawExt }
+}
+
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(min-width: 768px)').matches
+      : true,
+  )
+
+  useEffect(() => {
+    const mql = window.matchMedia('(min-width: 768px)')
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches)
+    mql.addEventListener('change', onChange)
+    return () => mql.removeEventListener('change', onChange)
+  }, [])
+
+  return isDesktop
+}
+
+export function FileEditor({
+  editing,
+  saving,
+  resetSeed = 0,
+  onSave,
+  onCancel,
+  onDirtyChange,
+}: Props) {
+  const formKey = editing
+    ? `edit:${editing.item.filename}:${resetSeed}`
+    : `new:${resetSeed}`
   const initialFilename = editing?.item.filename ?? ''
   const initialContent = editing?.content ?? ''
 
@@ -65,6 +130,7 @@ export function FileEditor({ editing, saving, onSave, onCancel }: Props) {
       saving={saving}
       onSave={onSave}
       onCancel={onCancel}
+      onDirtyChange={onDirtyChange}
     />
   )
 }
@@ -76,6 +142,19 @@ interface FormProps {
   saving: boolean
   onSave: Props['onSave']
   onCancel: Props['onCancel']
+  onDirtyChange?: (dirty: boolean) => void
+}
+
+function HtmlPreview({ content }: { content: string }) {
+  const deferredContent = useDeferredValue(content)
+  return (
+    <iframe
+      sandbox=""
+      srcDoc={deferredContent}
+      title="HTML 预览"
+      className="h-full w-full bg-white"
+    />
+  )
 }
 
 function FileEditorForm({
@@ -85,46 +164,186 @@ function FileEditorForm({
   saving,
   onSave,
   onCancel,
+  onDirtyChange,
 }: FormProps) {
   const initialFile = splitFilename(initialFilename)
   const [basename, setBasename] = useState(initialFile.basename)
   const [fileExt, setFileExt] = useState<FileExt>(initialFile.ext)
   const [content, setContent] = useState(initialContent)
-  // Markdown 分屏：桌面端默认显示预览，移动端默认隐藏
   const [previewVisible, setPreviewVisible] = useState(true)
-  // 移动端 Markdown Tab：'edit' | 'preview'
   const [mobileTab, setMobileTab] = useState<'edit' | 'preview'>('edit')
+  const [dragging, setDragging] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const isDesktop = useIsDesktop()
 
   const filename = `${basename}.${fileExt}`
   const basenameValid = BASENAME_RE.test(basename)
-  const canSave = !saving && basenameValid && content.length > 0
   const isMarkdown = fileExt === 'md'
+  const isHtml = fileExt === 'html'
   const isJson = fileExt === 'json'
+  const supportsPreview = isMarkdown || isHtml
 
-  // JSON 一键格式化（解析后 2 空格缩进重新输出）
+  // JSON 仍需非空合法 JSON；.md / .html 允许保存空文件
+  const contentReady = isJson ? content.trim().length > 0 : true
+  const canSave = !saving && basenameValid && contentReady
+
+  const isDirty = isEditMode
+    ? filename !== initialFilename || content !== initialContent
+    : basename.length > 0 || content.length > 0
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty)
+  }, [isDirty, onDirtyChange])
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false)
+    }
+  }, [onDirtyChange])
+
+  // 页面关闭/刷新时拦截未保存变更
+  useEffect(() => {
+    if (!isDirty) return
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [isDirty])
+
+  const handleSave = useCallback(() => {
+    if (!canSave) return
+    if (isJson) {
+      try {
+        JSON.parse(content)
+      } catch (e) {
+        toast.error(`JSON 格式错误: ${(e as Error).message}`)
+        return
+      }
+    }
+    const req: SaveFileRequest = { filename, content }
+    if (isEditMode && filename !== initialFilename) {
+      req.renameFrom = initialFilename
+    }
+    onSave(req)
+  }, [canSave, isJson, content, filename, isEditMode, initialFilename, onSave])
+
+  // Ctrl+S / Cmd+S 快捷键保存
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        handleSave()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [handleSave])
+
+  // JSON 一键格式化（解析失败时提示具体错误）
   const handleFormatJson = () => {
     try {
       setContent(JSON.stringify(JSON.parse(content), null, 2))
-    } catch {
-      // 解析失败时静默：保存时后端会再校验并报错
+      toast.success('JSON 已格式化')
+    } catch (e) {
+      toast.error(`JSON 格式错误: ${(e as Error).message}`)
     }
   }
 
-  const handleSave = () => {
-    if (!canSave) return
-    onSave({ filename, content })
+  // 从本地文件导入内容（新建态自动同步类型和文件名；编辑态仅填入内容）
+  const applyLocalFile = async (file: File) => {
+    const parsed = parseLocalFilename(file.name)
+    if (!parsed) {
+      toast.error('仅支持导入 .json / .md / .html 文件')
+      return
+    }
+    try {
+      const text = await file.text()
+      if (!isEditMode) {
+        setFileExt(parsed.ext)
+        if (parsed.basename) setBasename(parsed.basename)
+      } else if (parsed.ext !== fileExt) {
+        toast.warning(`已导入内容（原文件为 .${parsed.ext}，当前编辑 .${fileExt}）`)
+      }
+      setContent(text)
+      toast.success(`已导入本地文件 ${file.name}`)
+    } catch (e) {
+      toast.error(`读取文件失败: ${(e as Error).message}`)
+    }
   }
 
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (file) void applyLocalFile(file)
+  }
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault()
+    if (!dragging) setDragging(true)
+  }
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+    setDragging(false)
+  }
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault()
+    setDragging(false)
+    const file = e.dataTransfer.files?.[0]
+    if (file) void applyLocalFile(file)
+  }
+
+  const editorHeight = isDesktop ? 400 : 360
+
   const editorFallback = (
-    <div className="flex h-[400px] items-center justify-center rounded-md border bg-muted/30 text-sm text-muted-foreground">
+    <div
+      className="flex items-center justify-center rounded-md border bg-muted/30 text-sm text-muted-foreground"
+      style={{ height: editorHeight }}
+    >
       加载编辑器中…
     </div>
   )
 
+  const previewNode = (
+    <div className="overflow-hidden rounded-md border bg-background">
+      <div className="overflow-auto" style={{ height: editorHeight }}>
+        {isMarkdown ? (
+          <Suspense
+            fallback={
+              <div className="p-4 text-sm text-muted-foreground">加载预览…</div>
+            }
+          >
+            <MarkdownPreview content={content} />
+          </Suspense>
+        ) : (
+          <HtmlPreview content={content} />
+        )}
+      </div>
+    </div>
+  )
+
+  const editorNode = (
+    <Suspense fallback={editorFallback}>
+      <CodeEditor
+        value={content}
+        onChange={setContent}
+        language={fileExt}
+        height={editorHeight}
+      />
+    </Suspense>
+  )
+
   return (
-    <Card>
+    <Card
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className={cn(dragging && 'ring-2 ring-primary ring-offset-2')}
+    >
       <CardHeader>
-        <CardTitle className="flex items-center gap-2">
+        <CardTitle className="flex flex-wrap items-center gap-2">
           {isEditMode ? (
             <>
               <FileEdit className="h-5 w-5 text-primary" />
@@ -136,10 +355,20 @@ function FileEditorForm({
               新建文件
             </>
           )}
+          {isDirty && (
+            <Badge
+              variant="outline"
+              className="gap-1.5 border-amber-500/40 bg-amber-500/10 text-xs font-normal text-amber-700 dark:text-amber-400"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+              未保存
+            </Badge>
+          )}
         </CardTitle>
         <CardDescription>
           文件名需包含扩展名，仅支持 <code>.json</code> / <code>.md</code> /{' '}
-          <code>.html</code>。JSON 内容将自动校验并以 2 空格缩进格式化保存。
+          <code>.html</code>。支持拖入本地文件或按 <kbd>Ctrl+S</kbd> /{' '}
+          <kbd>⌘S</kbd> 快捷保存。
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -169,13 +398,14 @@ function FileEditorForm({
               </Select>
             </div>
             <div className="min-w-0 space-y-2">
-              <Label htmlFor="file-name">文件名</Label>
+              <Label htmlFor="file-name">
+                文件名{isEditMode ? '（可重命名）' : ''}
+              </Label>
               <Input
                 id="file-name"
                 placeholder="例如 config / readme / index"
                 value={basename}
                 onChange={(e) => setBasename(e.target.value)}
-                disabled={isEditMode}
                 aria-invalid={basename.length > 0 && !basenameValid}
                 spellCheck={false}
                 autoComplete="off"
@@ -185,6 +415,11 @@ function FileEditorForm({
           </div>
           <p className="break-all text-xs text-muted-foreground">
             完整路径名：<code>{filename}</code>
+            {isEditMode && filename !== initialFilename && (
+              <span className="ml-2 text-amber-600 dark:text-amber-400">
+                （保存后将从 <code>{initialFilename}</code> 重命名）
+              </span>
+            )}
           </p>
           {basename.length > 0 && !basenameValid && (
             <p className="text-xs text-destructive">
@@ -196,7 +431,24 @@ function FileEditorForm({
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Label>内容</Label>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-1.5">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,.md,.html,application/json,text/markdown,text/html"
+                className="hidden"
+                onChange={handleFileInputChange}
+              />
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => fileInputRef.current?.click()}
+                title="从本地导入文件"
+                type="button"
+              >
+                <Upload className="mr-1.5 h-3.5 w-3.5" />
+                从本地导入
+              </Button>
               {isJson && (
                 <Button
                   variant="ghost"
@@ -209,14 +461,13 @@ function FileEditorForm({
                   格式化
                 </Button>
               )}
-              {isMarkdown && (
+              {supportsPreview && isDesktop && (
                 <Button
                   variant="ghost"
                   size="sm"
                   onClick={() => setPreviewVisible((v) => !v)}
                   title="切换预览（桌面分屏）"
                   type="button"
-                  className="hidden md:inline-flex"
                 >
                   {previewVisible ? (
                     <>
@@ -234,106 +485,50 @@ function FileEditorForm({
             </div>
           </div>
 
-          {/* Markdown 桌面端：可分屏；移动端：Tab 切换 */}
-          {isMarkdown ? (
-            <>
-              {/* 移动端 Tab */}
-              <div className="flex rounded-md border bg-muted/30 p-0.5 md:hidden">
-                <button
-                  type="button"
-                  className={cn(
-                    'flex-1 rounded px-3 py-1.5 text-xs font-medium transition-colors',
-                    mobileTab === 'edit'
-                      ? 'bg-background shadow-sm'
-                      : 'text-muted-foreground',
-                  )}
-                  onClick={() => setMobileTab('edit')}
-                >
-                  编辑
-                </button>
-                <button
-                  type="button"
-                  className={cn(
-                    'flex-1 rounded px-3 py-1.5 text-xs font-medium transition-colors',
-                    mobileTab === 'preview'
-                      ? 'bg-background shadow-sm'
-                      : 'text-muted-foreground',
-                  )}
-                  onClick={() => setMobileTab('preview')}
-                >
-                  预览
-                </button>
-              </div>
-
-              {/* 桌面端：分屏布局 */}
+          {supportsPreview ? (
+            isDesktop ? (
               <div
                 className={cn(
-                  'hidden gap-3 md:grid',
-                  previewVisible ? 'md:grid-cols-2' : 'md:grid-cols-1',
+                  'grid gap-3',
+                  previewVisible ? 'grid-cols-2' : 'grid-cols-1',
                 )}
               >
-                <Suspense fallback={editorFallback}>
-                  <CodeEditor
-                    value={content}
-                    onChange={setContent}
-                    language="md"
-                    height={400}
-                  />
-                </Suspense>
-                {previewVisible && (
-                  <div className="overflow-hidden rounded-md border bg-background">
-                    <div className="h-[400px] overflow-auto">
-                      <Suspense
-                        fallback={
-                          <div className="p-4 text-sm text-muted-foreground">
-                            加载预览…
-                          </div>
-                        }
-                      >
-                        <MarkdownPreview content={content} />
-                      </Suspense>
-                    </div>
-                  </div>
-                )}
+                {editorNode}
+                {previewVisible && previewNode}
               </div>
-
-              {/* 移动端：仅显示当前 Tab */}
-              <div className="md:hidden">
-                {mobileTab === 'edit' ? (
-                  <Suspense fallback={editorFallback}>
-                    <CodeEditor
-                      value={content}
-                      onChange={setContent}
-                      language="md"
-                      height={360}
-                    />
-                  </Suspense>
-                ) : (
-                  <div className="overflow-hidden rounded-md border bg-background">
-                    <div className="h-[360px] overflow-auto">
-                      <Suspense
-                        fallback={
-                          <div className="p-4 text-sm text-muted-foreground">
-                            加载预览…
-                          </div>
-                        }
-                      >
-                        <MarkdownPreview content={content} />
-                      </Suspense>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </>
+            ) : (
+              <>
+                <div className="flex rounded-md border bg-muted/30 p-0.5">
+                  <button
+                    type="button"
+                    className={cn(
+                      'flex-1 rounded px-3 py-1.5 text-xs font-medium transition-colors',
+                      mobileTab === 'edit'
+                        ? 'bg-background shadow-sm'
+                        : 'text-muted-foreground',
+                    )}
+                    onClick={() => setMobileTab('edit')}
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    className={cn(
+                      'flex-1 rounded px-3 py-1.5 text-xs font-medium transition-colors',
+                      mobileTab === 'preview'
+                        ? 'bg-background shadow-sm'
+                        : 'text-muted-foreground',
+                    )}
+                    onClick={() => setMobileTab('preview')}
+                  >
+                    预览
+                  </button>
+                </div>
+                {mobileTab === 'edit' ? editorNode : previewNode}
+              </>
+            )
           ) : (
-            <Suspense fallback={editorFallback}>
-              <CodeEditor
-                value={content}
-                onChange={setContent}
-                language={fileExt}
-                height={400}
-              />
-            </Suspense>
+            editorNode
           )}
         </div>
 

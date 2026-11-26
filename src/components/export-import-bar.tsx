@@ -1,7 +1,4 @@
-// 导出/导入：提供两种 UI 形态
-//   1) ExportImportBar  - 两个按钮 + 弹窗（原项目页右上角工具栏样式）
-//   2) BackupRestoreCard - 设置页里的备份恢复卡片（上下堆叠两个全宽按钮）
-// 两者共享同一个 ImportDialog 与导出逻辑
+// 备份与恢复卡片（设置页）：导出全部数据 + 从 JSON 快照导入
 import { useRef, useState } from 'react'
 import {
   Download,
@@ -381,45 +378,7 @@ function ImportDialog({
   )
 }
 
-// ========== 形态 1：工具栏按钮组 ==========
-export function ExportImportBar(props: CommonProps) {
-  const { exporting, handleExport, importOpen, setImportOpen } =
-    useBackupRestore(props)
-
-  return (
-    <>
-      <Button
-        variant="outline"
-        onClick={handleExport}
-        disabled={exporting}
-        title="导出全部数据"
-      >
-        <Download className="h-4 w-4 sm:mr-2" />
-        <span className="hidden sm:inline">
-          {exporting ? '导出中…' : '导出'}
-        </span>
-      </Button>
-
-      <Button
-        variant="outline"
-        onClick={() => setImportOpen(true)}
-        title="从备份文件导入"
-      >
-        <Upload className="h-4 w-4 sm:mr-2" />
-        <span className="hidden sm:inline">导入</span>
-      </Button>
-
-      <ImportDialog
-        open={importOpen}
-        onOpenChange={setImportOpen}
-        onImported={props.onImported}
-        onUnauthorized={props.onUnauthorized}
-      />
-    </>
-  )
-}
-
-// ========== 形态 2：设置页备份恢复卡片 ==========
+// ========== 设置页备份恢复卡片 ==========
 export function BackupRestoreCard(props: CommonProps) {
   const { exporting, handleExport, importOpen, setImportOpen } =
     useBackupRestore(props)

@@ -14,6 +14,21 @@ export interface Project {
 // 项目下的单个文件
 export interface FileItem {
   filename: string // 含扩展名，如 post.md / config.json / index.html
+  size?: number // UTF-8 字节数
+  updatedAt?: number // 最后更新时间戳（毫秒）
+}
+
+// KV metadata：项目元信息（存在 proj:<id> 的 metadata 上，消除 listProjects 的 N+1 读）
+export interface ProjectKvMeta {
+  name: string
+  createdAt: number
+}
+
+// KV metadata：文件元信息（存在 file:<id>:<filename> 的 metadata 上）
+export interface FileKvMeta {
+  size: number
+  updatedAt: number
+  etag: string
 }
 
 // 创建项目请求
@@ -26,6 +41,7 @@ export interface CreateProjectRequest {
 export interface SaveFileRequest {
   filename: string // 含扩展名
   content: string
+  renameFrom?: string // 可选：从旧文件名重命名到 filename
 }
 
 // 删除文件请求

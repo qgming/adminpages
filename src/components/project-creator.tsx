@@ -1,6 +1,7 @@
 // 新建项目弹窗：英文 ID + 中文名
 import { useState } from 'react'
 import { FolderPlus } from 'lucide-react'
+import { validateProjectId } from '@/lib/project-id'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -19,14 +20,13 @@ interface Props {
   onCreate: (req: { id: string; name: string }) => boolean | Promise<boolean>
 }
 
-const ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
-
 export function ProjectCreator({ creating, onCreate }: Props) {
   const [open, setOpen] = useState(false)
   const [id, setId] = useState('')
   const [name, setName] = useState('')
 
-  const idValid = ID_RE.test(id)
+  const idError = id.length > 0 ? validateProjectId(id) : null
+  const idValid = id.length > 0 && idError === null
   const nameValid = name.trim().length > 0 && name.trim().length <= 32
   const canSubmit = !creating && idValid && nameValid
 
@@ -68,19 +68,15 @@ export function ProjectCreator({ creating, onCreate }: Props) {
             <Label htmlFor="proj-id">项目 ID（英文）</Label>
             <Input
               id="proj-id"
-              placeholder="例如 blog / docs / api"
+              placeholder="例如 blog / docs / app"
               value={id}
               onChange={(e) => setId(e.target.value.toLowerCase())}
-              aria-invalid={id.length > 0 && !idValid}
+              aria-invalid={!!idError}
               autoComplete="off"
               spellCheck={false}
-              onKeyDown={(e) => e.key === 'Enter' && handleSubmit()}
+              onKeyDown={(e) => e.key === 'Enter' && void handleSubmit()}
             />
-            {id.length > 0 && !idValid && (
-              <p className="text-xs text-destructive">
-                只允许小写字母、数字、下划线、连字符（首字符必须是字母或数字，1-32 位）
-              </p>
-            )}
+            {idError && <p className="text-xs text-destructive">{idError}</p>}
           </div>
           <div className="space-y-2">
             <Label htmlFor="proj-name">项目名称（中文）</Label>
@@ -91,7 +87,7 @@ export function ProjectCreator({ creating, onCreate }: Props) {
               onChange={(e) => setName(e.target.value)}
               aria-invalid={name.length > 0 && !nameValid}
               autoComplete="off"
-              onKeyDown={(e) => e.key === 'Enter' && handleSubmit()}
+              onKeyDown={(e) => e.key === 'Enter' && void handleSubmit()}
             />
           </div>
         </div>

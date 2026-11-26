@@ -1,6 +1,5 @@
 // 管理后台 - 设置页
-// 卡片网格（自适应高度）：外观 / 修改密码 / 版本信息 / 账号（登出）
-// 鉴权：未登录或 401 触发 TokenPrompt
+// 卡片网格（自适应高度）：版本信息 / 外观 / 备份与恢复 / 修改密码 / 账号（登出）
 import { useCallback, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -12,11 +11,11 @@ import {
   Github,
   LogOut,
   Info,
+  ShieldAlert,
 } from 'lucide-react'
 import { AdminShell } from '@/components/admin-shell'
-import { TokenPrompt } from '@/components/token-prompt'
 import { BackupRestoreCard } from '@/components/export-import-bar'
-import { Toaster } from '@/components/ui/sonner'
+import { useAuth } from '@/components/auth-context'
 import { toast } from 'sonner'
 import {
   Card,
@@ -47,40 +46,29 @@ import {
 } from '@/components/ui/alert-dialog'
 import { useTheme } from '@/components/theme-context'
 import type { Theme } from '@/components/theme-context'
-import {
-  changeAdminPassword,
-  clearToken,
-  getToken,
-  setToken,
-  UnauthorizedError,
-} from '@/api'
+import { changeAdminPassword, UnauthorizedError } from '@/api'
 
 // 版本号与仓库地址：写死，便于在版本卡片中展示
-const APP_VERSION = '1.0.0'
+const APP_VERSION = '1.1.0'
 const REPO_URL = 'https://github.com/qgming/adminpages'
 
 export function SettingsPage() {
   const navigate = useNavigate()
-  const [loggedIn, setLoggedIn] = useState(() => !!getToken())
-  const [tokenOpen, setTokenOpen] = useState(() => !getToken())
-  const [setupRequired, setSetupRequired] = useState(false)
-  const [authError, setAuthError] = useState<string | null>(null)
+  const { authenticated, envManaged, handleUnauthorized, logout } = useAuth()
+  const [loggingOut, setLoggingOut] = useState(false)
 
-  const handleUnauthorized = useCallback((setup = false) => {
-    const msg = setup ? '请先设置管理员密码' : 'Token 无效或已过期，请重新输入'
-    setSetupRequired(setup)
-    setAuthError(msg)
-    setTokenOpen(true)
-    setLoggedIn(false)
-    toast.error(msg)
-  }, [])
-
-  const handleLogout = useCallback(() => {
-    clearToken()
-    setLoggedIn(false)
-    toast.success('已登出')
-    navigate('/admin')
-  }, [navigate])
+  const handleLogout = useCallback(async () => {
+    setLoggingOut(true)
+    try {
+      await logout()
+      toast.success('已登出')
+      navigate('/admin')
+    } catch (err) {
+      toast.error(`登出失败: ${(err as Error).message}`)
+    } finally {
+      setLoggingOut(false)
+    }
+  }, [logout, navigate])
 
   return (
     <AdminShell>
@@ -88,9 +76,7 @@ export function SettingsPage() {
         <div className="mx-auto max-w-6xl space-y-6">
           <h1 className="text-3xl font-bold tracking-tight">设置</h1>
 
-          {/* 显式两列布局：用两个 flex-col 容器代替 columns，避免浏览器自动平衡造成的顺序不稳定
-              左列：版本信息 → 外观 → 备份与恢复
-              右列：修改密码 → 账号 */}
+          {/* 显式两列布局：左列 版本信息 → 外观 → 备份与恢复；右列 修改密码 → 账号 */}
           <div className="grid grid-cols-1 items-start gap-4 sm:gap-6 md:grid-cols-2">
             <div className="flex flex-col gap-4 sm:gap-6">
               <VersionInfoCard />
@@ -104,27 +90,19 @@ export function SettingsPage() {
             </div>
             <div className="flex flex-col gap-4 sm:gap-6">
               <ChangePasswordCard
+                envManaged={envManaged}
                 onUnauthorized={handleUnauthorized}
-                onPasswordChanged={() => setLoggedIn(true)}
               />
-              {loggedIn && <AccountCard onLogout={handleLogout} />}
+              {authenticated && (
+                <AccountCard
+                  loggingOut={loggingOut}
+                  onLogout={handleLogout}
+                />
+              )}
             </div>
           </div>
         </div>
       </div>
-
-      <TokenPrompt
-        open={tokenOpen}
-        onOpenChange={setTokenOpen}
-        onConfirm={() => {
-          setLoggedIn(true)
-          setAuthError(null)
-        }}
-        setupRequired={setupRequired}
-        errorMessage={authError}
-        onErrorDismiss={() => setAuthError(null)}
-      />
-      <Toaster richColors position="top-right" />
     </AdminShell>
   )
 }
@@ -144,10 +122,7 @@ function AppearanceCard() {
           <Label htmlFor="theme-select" className="text-sm">
             主题
           </Label>
-          <Select
-            value={theme}
-            onValueChange={(v) => setTheme(v as Theme)}
-          >
+          <Select value={theme} onValueChange={(v) => setTheme(v as Theme)}>
             <SelectTrigger id="theme-select" className="w-40">
               <SelectValue placeholder="选择主题" />
             </SelectTrigger>
@@ -193,8 +168,14 @@ function VersionInfoCard() {
   )
 }
 
-// 账号卡片：当前仅提供登出按钮
-function AccountCard({ onLogout }: { onLogout: () => void }) {
+// 账号卡片：登出清除 HttpOnly Cookie
+function AccountCard({
+  loggingOut,
+  onLogout,
+}: {
+  loggingOut: boolean
+  onLogout: () => Promise<void>
+}) {
   return (
     <Card>
       <CardHeader>
@@ -205,12 +186,16 @@ function AccountCard({ onLogout }: { onLogout: () => void }) {
       </CardHeader>
       <CardContent className="space-y-3">
         <p className="text-sm text-muted-foreground">
-          当前已登录。登出后会清除本地保存的 Token，下次访问需要重新输入。
+          当前已登录。登出后会清除登录会话 Cookie，下次访问需要重新输入管理员密码。
         </p>
         <AlertDialog>
           <AlertDialogTrigger asChild>
-            <Button variant="outline" className="w-full">
-              <LogOut className="mr-2 h-4 w-4" />
+            <Button variant="outline" className="w-full" disabled={loggingOut}>
+              {loggingOut ? (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              ) : (
+                <LogOut className="mr-2 h-4 w-4" />
+              )}
               登出账号
             </Button>
           </AlertDialogTrigger>
@@ -218,12 +203,14 @@ function AccountCard({ onLogout }: { onLogout: () => void }) {
             <AlertDialogHeader>
               <AlertDialogTitle>确认登出？</AlertDialogTitle>
               <AlertDialogDescription>
-                登出后会清除本地保存的 Token，下次访问需要重新输入。
+                登出后会清除当前登录会话，下次访问管理后台需要重新输入管理员密码。
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel>取消</AlertDialogCancel>
-              <AlertDialogAction onClick={onLogout}>登出</AlertDialogAction>
+              <AlertDialogCancel disabled={loggingOut}>取消</AlertDialogCancel>
+              <AlertDialogAction onClick={() => void onLogout()}>
+                登出
+              </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
@@ -233,13 +220,13 @@ function AccountCard({ onLogout }: { onLogout: () => void }) {
 }
 
 interface ChangePasswordCardProps {
+  envManaged: boolean
   onUnauthorized: (setup?: boolean) => void
-  onPasswordChanged: () => void
 }
 
 function ChangePasswordCard({
+  envManaged,
   onUnauthorized,
-  onPasswordChanged,
 }: ChangePasswordCardProps) {
   const [oldPwd, setOldPwd] = useState('')
   const [newPwd, setNewPwd] = useState('')
@@ -250,13 +237,20 @@ function ChangePasswordCard({
   const [submitting, setSubmitting] = useState(false)
 
   const canSubmit =
+    !envManaged &&
     oldPwd.length > 0 &&
     newPwd.length >= 8 &&
+    newPwd.trim().length > 0 &&
     confirmPwd.length > 0 &&
     !submitting
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (envManaged) return
+    if (newPwd.length < 8 || newPwd.trim().length === 0) {
+      toast.error('新密码至少需要 8 位且不能全为空白')
+      return
+    }
     if (newPwd !== confirmPwd) {
       toast.error('两次输入的新密码不一致')
       return
@@ -268,8 +262,6 @@ function ChangePasswordCard({
     setSubmitting(true)
     try {
       await changeAdminPassword(oldPwd, newPwd)
-      setToken(newPwd)
-      onPasswordChanged()
       setOldPwd('')
       setNewPwd('')
       setConfirmPwd('')
@@ -293,7 +285,18 @@ function ChangePasswordCard({
           修改密码
         </CardTitle>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
+        {envManaged && (
+          <div
+            role="note"
+            className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-300"
+          >
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>
+              当前管理员密码由环境变量 <code>ADMIN_TOKEN</code> 托管，无法在页面中在线修改。请前往 Cloudflare Pages 控制台修改环境变量后重新部署。
+            </span>
+          </div>
+        )}
         <form className="space-y-4" onSubmit={handleSubmit}>
           <PasswordField
             id="old-password"
@@ -303,6 +306,7 @@ function ChangePasswordCard({
             visible={showOld}
             onToggle={() => setShowOld((v) => !v)}
             autoComplete="current-password"
+            disabled={envManaged}
           />
           <PasswordField
             id="new-password"
@@ -313,6 +317,7 @@ function ChangePasswordCard({
             onToggle={() => setShowNew((v) => !v)}
             placeholder="请输入新密码"
             autoComplete="new-password"
+            disabled={envManaged}
           />
           <PasswordField
             id="confirm-password"
@@ -323,6 +328,7 @@ function ChangePasswordCard({
             onToggle={() => setShowConfirm((v) => !v)}
             placeholder="再次输入新密码"
             autoComplete="new-password"
+            disabled={envManaged}
           />
           <Button type="submit" className="w-full" disabled={!canSubmit}>
             {submitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
@@ -343,6 +349,7 @@ interface PasswordFieldProps {
   onToggle: () => void
   placeholder?: string
   autoComplete?: string
+  disabled?: boolean
 }
 
 function PasswordField({
@@ -354,6 +361,7 @@ function PasswordField({
   onToggle,
   placeholder,
   autoComplete,
+  disabled = false,
 }: PasswordFieldProps) {
   return (
     <div className="space-y-1.5">
@@ -368,14 +376,16 @@ function PasswordField({
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder}
           autoComplete={autoComplete}
+          disabled={disabled}
           className="pr-10"
         />
         <button
           type="button"
           onClick={onToggle}
+          disabled={disabled}
           tabIndex={-1}
           aria-label={visible ? '隐藏密码' : '显示密码'}
-          className="absolute inset-y-0 right-0 flex items-center px-3 text-muted-foreground hover:text-foreground"
+          className="absolute inset-y-0 right-0 flex items-center px-3 text-muted-foreground hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
         >
           {visible ? (
             <EyeOff className="h-4 w-4" />

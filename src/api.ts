@@ -1,8 +1,10 @@
-// 管理 API 客户端：统一注入 Bearer Token，封装错误（特别是 401 重新弹 token 框）
+// 管理 API 客户端：基于 HttpOnly Cookie 鉴权，统一附带 CSRF 防护请求头与错误处理
 import type {
+  AuthStatus,
   CreateProjectRequest,
   DeleteFileRequest,
   ExportSnapshot,
+  FileDetail,
   FileItem,
   ImportMode,
   ImportResult,
@@ -10,89 +12,39 @@ import type {
   SaveFileRequest,
 } from '@/types'
 
-// Token 持久化：localStorage 存储 + 7 天过期
-//   过期或不存在 → getToken() 返回 null，会触发登录弹窗
-//   401 / 用户登出 → clearToken() 清空 storage
-const TOKEN_STORAGE_KEY = 'tusi-admin-token'
-const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000 // 7 天
-
-interface StoredToken {
-  token: string
-  expiresAt: number
-}
-
-function readStoredToken(): string | null {
-  if (typeof localStorage === 'undefined') return null
+// 迁移清理：移除早期版本残留在 localStorage 中的明文密码
+const LEGACY_TOKEN_STORAGE_KEY = 'tusi-admin-token'
+if (typeof localStorage !== 'undefined') {
   try {
-    const raw = localStorage.getItem(TOKEN_STORAGE_KEY)
-    if (!raw) return null
-    const data = JSON.parse(raw) as Partial<StoredToken>
-    if (
-      typeof data.token !== 'string' ||
-      typeof data.expiresAt !== 'number' ||
-      Date.now() > data.expiresAt
-    ) {
-      localStorage.removeItem(TOKEN_STORAGE_KEY)
-      return null
-    }
-    return data.token
+    localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY)
   } catch {
-    return null
+    // 忽略私有模式或受限环境错误
   }
 }
 
-let adminToken: string | null = readStoredToken()
-
-export function getToken(): string | null {
-  return adminToken
-}
-
-export function setToken(token: string): void {
-  adminToken = token
-  if (typeof localStorage !== 'undefined') {
-    const payload: StoredToken = {
-      token,
-      expiresAt: Date.now() + TOKEN_TTL_MS,
-    }
-    try {
-      localStorage.setItem(TOKEN_STORAGE_KEY, JSON.stringify(payload))
-    } catch {
-      // 私有模式或配额满时静默失败，至少内存还能用
-    }
-  }
-}
-
-export function clearToken(): void {
-  adminToken = null
-  if (typeof localStorage !== 'undefined') {
-    try {
-      localStorage.removeItem(TOKEN_STORAGE_KEY)
-    } catch {
-      // 忽略
-    }
-  }
-}
-
-// 401 时抛出此错误，调用方需清 token 并重新弹 token 框
+// 401 时抛出此错误，调用方需重新弹出登录/初始化弹窗
 export class UnauthorizedError extends Error {
   setupRequired: boolean
 
-  constructor(setupRequired = false) {
-    super('未授权')
+  constructor(setupRequired = false, message = '未授权') {
+    super(message)
     this.name = 'UnauthorizedError'
     this.setupRequired = setupRequired
   }
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = getToken()
   const headers = new Headers(init?.headers)
-  if (token) headers.set('Authorization', `Bearer ${token}`)
+  headers.set('X-Requested-With', 'tusi-admin')
   if (init?.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
 
-  const res = await fetch(path, { ...init, headers })
+  const res = await fetch(path, {
+    ...init,
+    credentials: 'same-origin',
+    headers,
+  })
   let data: unknown = null
   const text = await res.text()
   if (text) {
@@ -102,23 +54,64 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
       data = text
     }
   }
+  const errorMessage =
+    data && typeof data === 'object' && 'error' in data
+      ? String((data as { error: unknown }).error)
+      : null
+
   if (res.status === 401) {
     const setupRequired =
       !!data &&
       typeof data === 'object' &&
       'setupRequired' in data &&
       Boolean((data as { setupRequired: unknown }).setupRequired)
-    clearToken()
-    throw new UnauthorizedError(setupRequired)
+    throw new UnauthorizedError(setupRequired, errorMessage ?? '未授权')
   }
   if (!res.ok) {
-    const msg =
-      (data && typeof data === 'object' && 'error' in data
-        ? String((data as { error: unknown }).error)
-        : null) ?? `请求失败 (${res.status})`
-    throw new Error(msg)
+    throw new Error(errorMessage ?? `请求失败 (${res.status})`)
   }
   return data as T
+}
+
+// ===== auth =====
+
+export function getAuthStatus(): Promise<AuthStatus> {
+  return apiFetch<AuthStatus>('/admin-api/auth-status').then((data) => ({
+    setupRequired: !!data?.setupRequired,
+    authenticated: !!data?.authenticated,
+    envManaged: !!data?.envManaged,
+  }))
+}
+
+export function setupAdminToken(token: string): Promise<{ ok: true }> {
+  return apiFetch<{ ok: true }>('/admin-api/setup', {
+    method: 'POST',
+    body: JSON.stringify({ token }),
+  })
+}
+
+export function loginAdmin(password: string): Promise<{ ok: true }> {
+  return apiFetch<{ ok: true }>('/admin-api/login', {
+    method: 'POST',
+    body: JSON.stringify({ password }),
+  })
+}
+
+export function logoutAdmin(): Promise<{ ok: true }> {
+  return apiFetch<{ ok: true }>('/admin-api/logout', {
+    method: 'POST',
+  })
+}
+
+// 修改管理员密码：旧密码错误返回 400（不会踢出登录），成功会刷新 HttpOnly Cookie
+export function changeAdminPassword(
+  oldPassword: string,
+  newPassword: string,
+): Promise<{ ok: true }> {
+  return apiFetch<{ ok: true }>('/admin-api/change-password', {
+    method: 'POST',
+    body: JSON.stringify({ oldPassword, newPassword }),
+  })
 }
 
 // ===== projects =====
@@ -129,31 +122,6 @@ export function listProjects(): Promise<{ projects: Project[] }> {
       projects: Array.isArray(data?.projects) ? data.projects : [],
     }),
   )
-}
-
-export function getAuthStatus(): Promise<{ setupRequired: boolean }> {
-  return apiFetch<{ setupRequired: boolean }>('/admin-api/auth-status').then(
-    (data) => ({ setupRequired: !!data.setupRequired }),
-  )
-}
-
-export function setupAdminToken(token: string): Promise<{ ok: true }> {
-  return apiFetch<{ ok: true }>('/admin-api/setup', {
-    method: 'POST',
-    body: JSON.stringify({ token }),
-  })
-}
-
-// 修改管理员密码：需要旧密码 + 新密码，成功后服务端会刷新存储的 hash
-// 注意：调用方负责在成功后调用 setToken(newPassword) 更新本地缓存
-export function changeAdminPassword(
-  oldPassword: string,
-  newPassword: string,
-): Promise<{ ok: true }> {
-  return apiFetch<{ ok: true }>('/admin-api/change-password', {
-    method: 'POST',
-    body: JSON.stringify({ oldPassword, newPassword }),
-  })
 }
 
 export function createProject(
@@ -199,6 +167,16 @@ export function listFiles(
   }))
 }
 
+// 读取单个文件最新内容（走管理鉴权接口，绕开公开缓存）
+export function getFileContent(
+  projectId: string,
+  filename: string,
+): Promise<FileDetail> {
+  return apiFetch<FileDetail>(
+    `/admin-api/files/${encodeURIComponent(projectId)}/${encodeURIComponent(filename)}`,
+  )
+}
+
 export function saveFile(
   projectId: string,
   req: SaveFileRequest,
@@ -223,18 +201,6 @@ export function deleteFile(
       body: JSON.stringify(req),
     },
   )
-}
-
-// 公开读取文件原文（无需鉴权）
-export async function fetchPublicFile(
-  projectId: string,
-  filename: string,
-): Promise<string> {
-  const res = await fetch(
-    `/${encodeURIComponent(projectId)}/${encodeURIComponent(filename)}`,
-    { cache: 'no-store' },
-  )
-  return res.ok ? res.text() : ''
 }
 
 // ===== export / import =====

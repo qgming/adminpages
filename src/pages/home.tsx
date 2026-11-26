@@ -1,7 +1,7 @@
 // 首页：菟丝品牌 + 大标题（打字机循环）+ 数据流示意
 // 桌面：水平布局（左卡 -> 中心服务 -> 右卡）
 // 移动：纵向布局（顶部来源卡 -> 中心服务 -> 底部 URL 卡），卡片更小
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Settings, FileJson, FileText, FileCode, Github } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
@@ -161,40 +161,56 @@ function computeGeometry(L: Layout) {
   }
 }
 
-export function HomePage() {
-  // 用 Array.from 安全切分多字节字符
-  const chars = Array.from(HERO_TITLE)
+// 用 Array.from 安全切分多字节字符（模块级常量，避免每次渲染重建）
+const HERO_TITLE_CHARS = Array.from(HERO_TITLE)
+
+// 独立打字机标题组件：隔离 140ms 定时重渲染，不影响下方 SVG 数据流舞台
+function HeroTypewriterTitle() {
   // 已显示的字符数；-1 表示已清空、等待下一轮开始
   const [shown, setShown] = useState(0)
-  // 是否移动端布局（<768px）
-  const [isMobile, setIsMobile] = useState(false)
 
   useEffect(() => {
-    const mql = window.matchMedia('(max-width: 767px)')
-    const update = () => setIsMobile(mql.matches)
-    update()
-    mql.addEventListener('change', update)
-    return () => mql.removeEventListener('change', update)
-  }, [])
-
-  useEffect(() => {
-    // 已清空、等待下一轮
     if (shown < 0) {
       const t = setTimeout(() => setShown(0), HOLD_BEFORE_RESTART)
       return () => clearTimeout(t)
     }
-    // 正在打字
-    if (shown < chars.length) {
+    if (shown < HERO_TITLE_CHARS.length) {
       const t = setTimeout(() => setShown((n) => n + 1), TYPE_INTERVAL)
       return () => clearTimeout(t)
     }
-    // 打满后：停留 -> 进入清空状态
     const t = setTimeout(() => setShown(-1), HOLD_AFTER_FULL)
     return () => clearTimeout(t)
-  }, [shown, chars.length])
+  }, [shown])
+
+  return (
+    <h1 className="min-h-[1em] text-3xl font-bold leading-tight tracking-tight sm:text-5xl md:text-7xl">
+      <span aria-label={HERO_TITLE}>
+        {HERO_TITLE_CHARS.slice(0, Math.max(shown, 0)).join('')}
+        <span className="typewriter-caret text-primary" aria-hidden="true">
+          丨
+        </span>
+      </span>
+    </h1>
+  )
+}
+
+export function HomePage() {
+  // 是否移动端布局（<768px）
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : false,
+  )
+
+  useEffect(() => {
+    const mql = window.matchMedia('(max-width: 767px)')
+    const update = (e: MediaQueryListEvent) => setIsMobile(e.matches)
+    mql.addEventListener('change', update)
+    return () => mql.removeEventListener('change', update)
+  }, [])
 
   const L = isMobile ? LAYOUT_MOBILE : LAYOUT_DESKTOP
-  const G = computeGeometry(L)
+  const G = useMemo(() => computeGeometry(L), [L])
 
   return (
     <div className="min-h-dvh bg-background">
@@ -236,17 +252,7 @@ export function HomePage() {
           {/* 大标题 + 亮点句
               min-h-[1em] 防止打字机清空瞬间标题高度塌缩、下方内容抖动 */}
           <div className="space-y-4 text-center">
-            <h1 className="min-h-[1em] text-3xl font-bold leading-tight tracking-tight sm:text-5xl md:text-7xl">
-              <span aria-label={HERO_TITLE}>
-                {chars.slice(0, Math.max(shown, 0)).join('')}
-                <span
-                  className="typewriter-caret text-primary"
-                  aria-hidden="true"
-                >
-                  丨
-                </span>
-              </span>
-            </h1>
+            <HeroTypewriterTitle />
             <p className="mx-auto max-w-2xl text-base text-muted-foreground sm:text-lg">
               让每一份 JSON / Markdown / HTML 都拥有自己的地址。
             </p>

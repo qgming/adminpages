@@ -1,14 +1,26 @@
-// 管理 API（全部需要 Bearer Token 鉴权）
+// 管理 API（支持 HttpOnly Session Cookie + Bearer Token 双鉴权）
 //
-// 路由：
-//   GET    /admin-api/projects           列出全部项目
-//   POST   /admin-api/projects           创建项目（body: { id, name }）
-//   PUT    /admin-api/projects/<id>      更新项目（body: { name?, newId? }）
-//   DELETE /admin-api/projects/<id>      删除项目（连带其下所有文件）
+// 无需鉴权路由：
+//   GET    /admin-api/auth-status             返回 { setupRequired, authenticated, envManaged }
+//   POST   /admin-api/setup                   首次初始化密码（body: { token } 或 { password }），成功签发 Cookie
+//   POST   /admin-api/login                   登录（body: { password } 或 { token }），含 IP 限流，成功签发 Cookie
+//   POST   /admin-api/logout                  登出，清除 Session Cookie
 //
-//   GET    /admin-api/files/<id>         列出项目下的文件
-//   POST   /admin-api/files/<id>         保存文件（body: { filename, content }）
-//   DELETE /admin-api/files/<id>         删除文件（body: { filename }）
+// 需要鉴权路由（Cookie 写操作额外要求 X-Requested-With: tusi-admin）：
+//   POST   /admin-api/change-password         修改管理员密码（body: { oldPassword, newPassword }）
+//
+//   GET    /admin-api/projects                列出全部项目（metadata 优先，消除 N+1）
+//   POST   /admin-api/projects                创建项目（body: { id, name }）
+//   PUT    /admin-api/projects/<id>           更新项目（body: { name?, newId? }）
+//   DELETE /admin-api/projects/<id>           删除项目（连带其下所有文件与边缘缓存）
+//
+//   GET    /admin-api/files/<id>              列出项目下的文件（含 size/updatedAt）
+//   GET    /admin-api/files/<id>/<filename>   直读 KV 文件原文（绕过公开边缘缓存）
+//   POST   /admin-api/files/<id>              保存/重命名文件（body: { filename, content, renameFrom? }）
+//   DELETE /admin-api/files/<id>              删除文件（body: { filename }）
+//
+//   GET    /admin-api/export                  导出全部项目与文件快照
+//   POST   /admin-api/import                  导入快照（mode: skip | overwrite | replace）
 import type {
   CreateProjectRequest,
   DeleteFileRequest,
@@ -16,26 +28,39 @@ import type {
   ExportSnapshot,
   ExportedProject,
   FileItem,
+  FileKvMeta,
   ImportMode,
   ImportRequest,
   ImportResult,
   Project,
+  ProjectKvMeta,
   SaveFileRequest,
 } from '../_types'
 import {
+  MAX_FILE_BYTES,
+  changeAdminPassword,
+  computeEtag,
   fileKey,
   fileKeyPrefix,
+  getAuthStatus,
   isValidProjectId,
   isValidProjectName,
-  isAdminSetupRequired,
   jsonResponse,
+  loginAdmin,
+  logoutAdmin,
+  mapWithConcurrency,
   parseFilename,
   projectKey,
+  purgePublicCache,
   requireAuth,
   requireKvBinding,
   setupAdminToken,
-  changeAdminPassword,
+  utf8ByteLength,
 } from '../_utils'
+
+const KV_CONCURRENCY = 8
+
+type AdminContext = EventContext<Env, string, unknown>
 
 // 取出 [[route]] 的所有段
 function getSegments(raw: string | string[] | undefined): string[] {
@@ -43,11 +68,85 @@ function getSegments(raw: string | string[] | undefined): string[] {
   return Array.isArray(raw) ? raw : [raw]
 }
 
-// 项目元信息读写
-async function readProject(
+// 异步调度边缘缓存清理，避免拖慢 API 响应
+function scheduleCachePurge(
+  ctx: AdminContext,
+  targets: { projectId: string; filename: string }[],
+): void {
+  if (targets.length === 0) return
+  const task = mapWithConcurrency(targets, KV_CONCURRENCY, (t) =>
+    purgePublicCache(ctx.request, t.projectId, t.filename),
+  ).then(() => undefined)
+  try {
+    ctx.waitUntil(task)
+  } catch {
+    // 兼容无 waitUntil 的测试环境
+  }
+}
+
+// 校验并解析 KV metadata 上的项目元信息
+function parseProjectMeta(raw: unknown): ProjectKvMeta | null {
+  if (!raw || typeof raw !== 'object') return null
+  const data = raw as { name?: unknown; createdAt?: unknown }
+  if (typeof data.name === 'string' && typeof data.createdAt === 'number') {
+    return { name: data.name, createdAt: data.createdAt }
+  }
+  return null
+}
+
+// 校验并解析 KV metadata 上的文件元信息
+function parseFileMeta(raw: unknown): Partial<FileKvMeta> {
+  if (!raw || typeof raw !== 'object') return {}
+  const data = raw as {
+    size?: unknown
+    updatedAt?: unknown
+    etag?: unknown
+  }
+  const out: Partial<FileKvMeta> = {}
+  if (typeof data.size === 'number') out.size = data.size
+  if (typeof data.updatedAt === 'number') out.updatedAt = data.updatedAt
+  if (typeof data.etag === 'string') out.etag = data.etag
+  return out
+}
+
+// 项目元信息写入（同时写入 value 与 metadata）
+async function putProject(env: Env, project: Project): Promise<void> {
+  const metadata: ProjectKvMeta = {
+    name: project.name,
+    createdAt: project.createdAt,
+  }
+  await env.KV_BINDING.put(projectKey(project.id), JSON.stringify(project), {
+    metadata,
+  })
+}
+
+// 文件内容写入（计算 size / updatedAt / etag 并存入 metadata）
+async function putFileWithMeta(
   env: Env,
-  id: string,
-): Promise<Project | null> {
+  projectId: string,
+  filename: string,
+  content: string,
+  overrideMeta?: Partial<FileKvMeta>,
+): Promise<FileKvMeta> {
+  const size =
+    typeof overrideMeta?.size === 'number'
+      ? overrideMeta.size
+      : utf8ByteLength(content)
+  const updatedAt =
+    typeof overrideMeta?.updatedAt === 'number'
+      ? overrideMeta.updatedAt
+      : Date.now()
+  const etag =
+    typeof overrideMeta?.etag === 'string'
+      ? overrideMeta.etag
+      : await computeEtag(content)
+  const metadata: FileKvMeta = { size, updatedAt, etag }
+  await env.KV_BINDING.put(fileKey(projectId, filename), content, { metadata })
+  return metadata
+}
+
+// 项目元信息读取
+async function readProject(env: Env, id: string): Promise<Project | null> {
   const raw = await env.KV_BINDING.get(projectKey(id))
   if (!raw) return null
   try {
@@ -68,19 +167,84 @@ async function readProject(
   return null
 }
 
+// 分页列出全部 proj:* 键（优先读 metadata，历史老数据 fallback 读正文并异步回填 metadata）
+async function listAllProjects(ctx: AdminContext): Promise<Project[]> {
+  const { env } = ctx
+  const projects: Project[] = []
+  const legacyIds: string[] = []
+
+  let cursor: string | undefined
+  for (;;) {
+    const page = await env.KV_BINDING.list<ProjectKvMeta>({
+      prefix: 'proj:',
+      cursor,
+      limit: 1000,
+    })
+    for (const key of page.keys) {
+      const id = key.name.slice('proj:'.length)
+      if (!id) continue
+      const meta = parseProjectMeta(key.metadata)
+      if (meta) {
+        projects.push({ id, name: meta.name, createdAt: meta.createdAt })
+      } else {
+        legacyIds.push(id)
+      }
+    }
+    if (page.list_complete) break
+    cursor = page.cursor
+  }
+
+  if (legacyIds.length > 0) {
+    const legacyProjects = await mapWithConcurrency(
+      legacyIds,
+      KV_CONCURRENCY,
+      async (id) => {
+        const proj = await readProject(env, id)
+        if (!proj) return null
+        // 顺手回填 metadata，后续列表不再产生额外读取
+        try {
+          ctx.waitUntil(putProject(env, proj).catch(() => undefined))
+        } catch {
+          // 忽略
+        }
+        return proj
+      },
+    )
+    for (const proj of legacyProjects) {
+      if (proj) projects.push(proj)
+    }
+  }
+
+  projects.sort((a, b) => b.createdAt - a.createdAt)
+  return projects
+}
+
+// 分页列出指定前缀的全部键名
+async function listKeysByPrefix(
+  env: Env,
+  prefix: string,
+): Promise<{ name: string; metadata?: unknown }[]> {
+  const keys: { name: string; metadata?: unknown }[] = []
+  let cursor: string | undefined
+  for (;;) {
+    const page = await env.KV_BINDING.list({
+      prefix,
+      cursor,
+      limit: 1000,
+    })
+    for (const key of page.keys) {
+      keys.push({ name: key.name, metadata: key.metadata })
+    }
+    if (page.list_complete) break
+    cursor = page.cursor
+  }
+  return keys
+}
+
 // ===== projects =====
 
-async function listProjects(env: Env): Promise<Response> {
-  const result = await env.KV_BINDING.list({ prefix: 'proj:', limit: 1000 })
-  const projects: Project[] = []
-  for (const key of result.keys) {
-    const id = key.name.slice('proj:'.length)
-    if (!id) continue
-    const proj = await readProject(env, id)
-    if (proj) projects.push(proj)
-  }
-  // 按创建时间倒序
-  projects.sort((a, b) => b.createdAt - a.createdAt)
+async function listProjects(ctx: AdminContext): Promise<Response> {
+  const projects = await listAllProjects(ctx)
   return jsonResponse({ projects })
 }
 
@@ -108,7 +272,6 @@ async function createProject(
     return jsonResponse({ error: '项目名称必须是 1-32 位非空字符' }, 400)
   }
 
-  // 已存在校验
   const existing = await env.KV_BINDING.get(projectKey(id))
   if (existing) {
     return jsonResponse({ error: '项目 ID 已存在' }, 409)
@@ -119,18 +282,16 @@ async function createProject(
     name: name.trim(),
     createdAt: Date.now(),
   }
-  await env.KV_BINDING.put(projectKey(id), JSON.stringify(project))
+  await putProject(env, project)
   return jsonResponse({ ok: true, project })
 }
 
 // 更新项目：支持改名与改 ID
-// 改 ID 的代价较大：需要把 file:<oldId>:* 全部迁移到 file:<newId>:*，再删除旧条目和旧 proj:<oldId>
-// 失败语义：迁移失败时不回滚（KV 没有事务），但只要新 ID 校验通过且无冲突，重试是安全的
 async function updateProject(
-  request: Request,
-  env: Env,
+  ctx: AdminContext,
   projectId: string,
 ): Promise<Response> {
+  const { request, env } = ctx
   if (!isValidProjectId(projectId)) {
     return jsonResponse({ error: '无效的项目 ID' }, 400)
   }
@@ -149,7 +310,6 @@ async function updateProject(
     return jsonResponse({ error: '请求体不是合法 JSON' }, 400)
   }
 
-  // 解析新值；未传字段视为不变
   const nextName =
     typeof body.name === 'string' ? body.name.trim() : proj.name
   const nextId =
@@ -174,7 +334,7 @@ async function updateProject(
       return jsonResponse({ ok: true, project: proj })
     }
     const updated: Project = { ...proj, name: nextName }
-    await env.KV_BINDING.put(projectKey(projectId), JSON.stringify(updated))
+    await putProject(env, updated)
     return jsonResponse({ ok: true, project: updated })
   }
 
@@ -184,37 +344,25 @@ async function updateProject(
     return jsonResponse({ error: '目标项目 ID 已存在' }, 409)
   }
 
-  // 迁移所有文件：读出旧 file:<oldId>:* 全部，按新键写入；旧键稍后清理
-  // 注意：KV 没有原子事务，过程中失败会有部分新键写入但旧键还在的不一致；
-  //       由于新键正确写入，且旧 proj 元信息此时未变，重试整个 update 仍是安全的
-  const filesToMigrate: { newKey: string; oldKey: string; content: string }[] =
-    []
-  let cursor: string | undefined
-  for (;;) {
-    const page = await env.KV_BINDING.list({
-      prefix: fileKeyPrefix(projectId),
-      cursor,
-      limit: 1000,
-    })
-    for (const key of page.keys) {
-      const filename = key.name.slice(fileKeyPrefix(projectId).length)
-      if (!filename) continue
-      const content = await env.KV_BINDING.get(key.name)
-      if (content === null) continue
-      filesToMigrate.push({
-        newKey: fileKey(nextId, filename),
-        oldKey: key.name,
-        content,
-      })
-    }
-    if (page.list_complete) break
-    cursor = page.cursor
-  }
+  // 列出旧项目下所有文件键
+  const prefix = fileKeyPrefix(projectId)
+  const oldKeys = await listKeysByPrefix(env, prefix)
+  const fileEntries = oldKeys
+    .map((k) => ({
+      oldKey: k.name,
+      filename: k.name.slice(prefix.length),
+      meta: parseFileMeta(k.metadata),
+    }))
+    .filter((entry) => Boolean(entry.filename))
 
-  // 写入新键
-  await Promise.all(
-    filesToMigrate.map((f) => env.KV_BINDING.put(f.newKey, f.content)),
-  )
+  // 受控并发读取并写入新键（携带完整 metadata）
+  const migrated: { oldKey: string; filename: string }[] = []
+  await mapWithConcurrency(fileEntries, KV_CONCURRENCY, async (entry) => {
+    const content = await env.KV_BINDING.get(entry.oldKey)
+    if (content === null) return
+    await putFileWithMeta(env, nextId, entry.filename, content, entry.meta)
+    migrated.push({ oldKey: entry.oldKey, filename: entry.filename })
+  })
 
   // 写入新 proj 元数据
   const updated: Project = {
@@ -222,41 +370,46 @@ async function updateProject(
     name: nextName,
     createdAt: proj.createdAt,
   }
-  await env.KV_BINDING.put(projectKey(nextId), JSON.stringify(updated))
+  await putProject(env, updated)
 
-  // 清理旧键（先文件后 proj 元数据；如果中途失败，下次仍能通过 listProjects 看到旧项目空壳，
-  //   用户可以手动删除）
-  await Promise.all(
-    filesToMigrate.map((f) => env.KV_BINDING.delete(f.oldKey)),
+  // 受控并发清理旧文件键，最后删旧 proj 键
+  await mapWithConcurrency(migrated, KV_CONCURRENCY, (item) =>
+    env.KV_BINDING.delete(item.oldKey),
   )
   await env.KV_BINDING.delete(projectKey(projectId))
+
+  // 清理旧路径与新路径边缘缓存
+  const cacheTargets: { projectId: string; filename: string }[] = []
+  for (const item of migrated) {
+    cacheTargets.push({ projectId, filename: item.filename })
+    cacheTargets.push({ projectId: nextId, filename: item.filename })
+  }
+  scheduleCachePurge(ctx, cacheTargets)
 
   return jsonResponse({ ok: true, project: updated })
 }
 
 async function deleteProject(
-  env: Env,
+  ctx: AdminContext,
   id: string,
 ): Promise<Response> {
+  const { env } = ctx
   if (!isValidProjectId(id)) {
     return jsonResponse({ error: '无效的项目 ID' }, 400)
   }
 
-  // 级联删除项目下所有文件（KV 不支持原子批删，循环 delete）
-  // 使用 cursor 分页处理超过 1000 个文件的极端场景
-  let cursor: string | undefined
-  for (;;) {
-    const page = await env.KV_BINDING.list({
-      prefix: fileKeyPrefix(id),
-      cursor,
-      limit: 1000,
-    })
-    await Promise.all(page.keys.map((k) => env.KV_BINDING.delete(k.name)))
-    if (page.list_complete) break
-    cursor = page.cursor
-  }
+  const prefix = fileKeyPrefix(id)
+  const keys = await listKeysByPrefix(env, prefix)
+  const cacheTargets: { projectId: string; filename: string }[] = []
+
+  await mapWithConcurrency(keys, KV_CONCURRENCY, async (k) => {
+    const filename = k.name.slice(prefix.length)
+    if (filename) cacheTargets.push({ projectId: id, filename })
+    await env.KV_BINDING.delete(k.name)
+  })
 
   await env.KV_BINDING.delete(projectKey(id))
+  scheduleCachePurge(ctx, cacheTargets)
   return jsonResponse({ ok: true })
 }
 
@@ -271,31 +424,68 @@ async function listFiles(env: Env, projectId: string): Promise<Response> {
     return jsonResponse({ error: '项目不存在' }, 404)
   }
 
+  const prefix = fileKeyPrefix(projectId)
+  const keys = await listKeysByPrefix(env, prefix)
   const items: FileItem[] = []
-  let cursor: string | undefined
-  for (;;) {
-    const page = await env.KV_BINDING.list({
-      prefix: fileKeyPrefix(projectId),
-      cursor,
-      limit: 1000,
-    })
-    for (const key of page.keys) {
-      const filename = key.name.slice(fileKeyPrefix(projectId).length)
-      if (filename) items.push({ filename })
-    }
-    if (page.list_complete) break
-    cursor = page.cursor
+  for (const key of keys) {
+    const filename = key.name.slice(prefix.length)
+    if (!filename) continue
+    const meta = parseFileMeta(key.metadata)
+    const item: FileItem = { filename }
+    if (typeof meta.size === 'number') item.size = meta.size
+    if (typeof meta.updatedAt === 'number') item.updatedAt = meta.updatedAt
+    items.push(item)
   }
-  // 按文件名升序
   items.sort((a, b) => a.filename.localeCompare(b.filename))
   return jsonResponse({ project: proj, items })
 }
 
-async function saveFile(
-  request: Request,
+// 直接从 KV 读取单个文件原文（绕过公开边缘缓存，供后台编辑器使用）
+async function getFile(
   env: Env,
   projectId: string,
+  rawFilename: string,
 ): Promise<Response> {
+  if (!isValidProjectId(projectId)) {
+    return jsonResponse({ error: '无效的项目 ID' }, 400)
+  }
+  const parsed = parseFilename(rawFilename)
+  if (!parsed) {
+    return jsonResponse({ error: '无效的文件名' }, 400)
+  }
+
+  const { value, metadata } = await env.KV_BINDING.getWithMetadata<FileKvMeta>(
+    fileKey(projectId, parsed.full),
+    'text',
+  )
+  if (value === null) {
+    return jsonResponse({ error: '文件不存在' }, 404)
+  }
+
+  const meta = parseFileMeta(metadata)
+  const size =
+    typeof meta.size === 'number' ? meta.size : utf8ByteLength(value)
+  const payload: {
+    filename: string
+    content: string
+    size: number
+    updatedAt?: number
+  } = {
+    filename: parsed.full,
+    content: value,
+    size,
+  }
+  if (typeof meta.updatedAt === 'number') {
+    payload.updatedAt = meta.updatedAt
+  }
+  return jsonResponse(payload)
+}
+
+async function saveFile(
+  ctx: AdminContext,
+  projectId: string,
+): Promise<Response> {
+  const { request, env } = ctx
   if (!isValidProjectId(projectId)) {
     return jsonResponse({ error: '无效的项目 ID' }, 400)
   }
@@ -324,26 +514,69 @@ async function saveFile(
     return jsonResponse({ error: 'content 必须是字符串' }, 400)
   }
 
+  // 可选重命名校验
+  let renameFromFull: string | null = null
+  if (body.renameFrom !== undefined && body.renameFrom !== '') {
+    const parsedFrom = parseFilename(body.renameFrom)
+    if (!parsedFrom) {
+      return jsonResponse({ error: '原文件名不合法' }, 400)
+    }
+    if (parsedFrom.full !== parsed.full) {
+      const targetExists = await env.KV_BINDING.get(
+        fileKey(projectId, parsed.full),
+      )
+      if (targetExists !== null) {
+        return jsonResponse({ error: '目标文件名已存在' }, 409)
+      }
+      renameFromFull = parsedFrom.full
+    }
+  }
+
   let toStore = body.content
   if (parsed.ext === 'json') {
     try {
       const parsedJson: unknown = JSON.parse(body.content)
-      // 重新格式化为 2 空格缩进，便于阅读
       toStore = JSON.stringify(parsedJson, null, 2)
     } catch {
       return jsonResponse({ error: '无效的 JSON 格式' }, 400)
     }
   }
 
-  await env.KV_BINDING.put(fileKey(projectId, parsed.full), toStore)
-  return jsonResponse({ ok: true, content: toStore })
+  const size = utf8ByteLength(toStore)
+  if (size > MAX_FILE_BYTES) {
+    return jsonResponse(
+      { error: `文件内容超过上限（最大 ${MAX_FILE_BYTES / (1024 * 1024)} MiB）` },
+      413,
+    )
+  }
+
+  const meta = await putFileWithMeta(env, projectId, parsed.full, toStore, {
+    size,
+  })
+
+  const cacheTargets: { projectId: string; filename: string }[] = [
+    { projectId, filename: parsed.full },
+  ]
+  if (renameFromFull) {
+    await env.KV_BINDING.delete(fileKey(projectId, renameFromFull))
+    cacheTargets.push({ projectId, filename: renameFromFull })
+  }
+  scheduleCachePurge(ctx, cacheTargets)
+
+  return jsonResponse({
+    ok: true,
+    filename: parsed.full,
+    content: toStore,
+    size: meta.size,
+    updatedAt: meta.updatedAt,
+  })
 }
 
 async function deleteFile(
-  request: Request,
-  env: Env,
+  ctx: AdminContext,
   projectId: string,
 ): Promise<Response> {
+  const { request, env } = ctx
   if (!isValidProjectId(projectId)) {
     return jsonResponse({ error: '无效的项目 ID' }, 400)
   }
@@ -358,43 +591,40 @@ async function deleteFile(
     return jsonResponse({ error: '无效的文件名' }, 400)
   }
   await env.KV_BINDING.delete(fileKey(projectId, parsed.full))
+  scheduleCachePurge(ctx, [{ projectId, filename: parsed.full }])
   return jsonResponse({ ok: true })
 }
 
 // ===== export / import =====
 
-// 导出全部数据：遍历所有项目及其文件，组装为快照
-async function exportAll(env: Env): Promise<Response> {
-  const projects: ExportedProject[] = []
+// 导出全部数据：分页拉取所有项目，并用受控并发读取文件内容
+async function exportAll(ctx: AdminContext): Promise<Response> {
+  const { env } = ctx
+  const projects = await listAllProjects(ctx)
+  const exportedProjects: ExportedProject[] = []
 
-  // 拉取所有 proj:* 键
-  const projList = await env.KV_BINDING.list({ prefix: 'proj:', limit: 1000 })
-  for (const key of projList.keys) {
-    const id = key.name.slice('proj:'.length)
-    if (!id) continue
-    const proj = await readProject(env, id)
-    if (!proj) continue
+  for (const proj of projects) {
+    const prefix = fileKeyPrefix(proj.id)
+    const fileKeys = await listKeysByPrefix(env, prefix)
+    const validEntries = fileKeys
+      .map((k) => ({ key: k.name, filename: k.name.slice(prefix.length) }))
+      .filter((entry) => Boolean(entry.filename))
 
-    // 拉取该项目下全部文件
-    const files: { filename: string; content: string }[] = []
-    let cursor: string | undefined
-    for (;;) {
-      const page = await env.KV_BINDING.list({
-        prefix: fileKeyPrefix(id),
-        cursor,
-        limit: 1000,
-      })
-      for (const fileKeyEntry of page.keys) {
-        const filename = fileKeyEntry.name.slice(fileKeyPrefix(id).length)
-        if (!filename) continue
-        const content = await env.KV_BINDING.get(fileKeyEntry.name)
-        if (content !== null) files.push({ filename, content })
-      }
-      if (page.list_complete) break
-      cursor = page.cursor
-    }
+    const loaded = await mapWithConcurrency(
+      validEntries,
+      KV_CONCURRENCY,
+      async (entry) => {
+        const content = await env.KV_BINDING.get(entry.key)
+        return content !== null ? { filename: entry.filename, content } : null
+      },
+    )
 
-    projects.push({
+    const files = loaded.filter(
+      (f): f is { filename: string; content: string } => f !== null,
+    )
+    files.sort((a, b) => a.filename.localeCompare(b.filename))
+
+    exportedProjects.push({
       id: proj.id,
       name: proj.name,
       createdAt: proj.createdAt,
@@ -405,26 +635,32 @@ async function exportAll(env: Env): Promise<Response> {
   const snapshot: ExportSnapshot = {
     version: 1,
     exportedAt: Date.now(),
-    projects,
+    projects: exportedProjects,
   }
   return jsonResponse(snapshot)
 }
 
-// 按前缀清空 KV 中所有键
-async function purgeByPrefix(env: Env, prefix: string): Promise<void> {
-  let cursor: string | undefined
-  for (;;) {
-    const page = await env.KV_BINDING.list({ prefix, cursor, limit: 1000 })
-    await Promise.all(page.keys.map((k) => env.KV_BINDING.delete(k.name)))
-    if (page.list_complete) break
-    cursor = page.cursor
-  }
+// 按前缀清空 KV 中所有键（返回被删除的键名列表，用于后续清理缓存）
+async function purgeByPrefix(env: Env, prefix: string): Promise<string[]> {
+  const keys = await listKeysByPrefix(env, prefix)
+  await mapWithConcurrency(keys, KV_CONCURRENCY, (k) =>
+    env.KV_BINDING.delete(k.name),
+  )
+  return keys.map((k) => k.name)
 }
 
-// 清空所有项目数据（保留管理员密码）
-async function purgeAllData(env: Env): Promise<void> {
-  await purgeByPrefix(env, 'file:')
-  await purgeByPrefix(env, 'proj:')
+// 解析 file:<projectId>:<filename> 键为缓存清理目标
+function parseFileKeyTarget(
+  keyName: string,
+): { projectId: string; filename: string } | null {
+  if (!keyName.startsWith('file:')) return null
+  const rest = keyName.slice('file:'.length)
+  const sep = rest.indexOf(':')
+  if (sep <= 0 || sep === rest.length - 1) return null
+  return {
+    projectId: rest.slice(0, sep),
+    filename: rest.slice(sep + 1),
+  }
 }
 
 function isValidMode(value: unknown): value is ImportMode {
@@ -432,10 +668,8 @@ function isValidMode(value: unknown): value is ImportMode {
 }
 
 // 导入数据
-async function importAll(
-  request: Request,
-  env: Env,
-): Promise<Response> {
+async function importAll(ctx: AdminContext): Promise<Response> {
+  const { request, env } = ctx
   let body: ImportRequest
   try {
     body = (await request.json()) as ImportRequest
@@ -454,7 +688,10 @@ async function importAll(
     return jsonResponse({ error: '数据快照格式错误' }, 400)
   }
   if (data.version !== 1) {
-    return jsonResponse({ error: `不支持的快照版本: ${String(data.version)}` }, 400)
+    return jsonResponse(
+      { error: `不支持的快照版本: ${String(data.version)}` },
+      400,
+    )
   }
 
   const result: ImportResult = {
@@ -462,10 +699,16 @@ async function importAll(
     skipped: { projects: 0, files: 0 },
     errors: [],
   }
+  const cacheTargets: { projectId: string; filename: string }[] = []
 
-  // 替换模式：先清空
+  // 替换模式：先清空所有项目与文件（保留管理员密码与 session 密钥）
   if (body.mode === 'replace') {
-    await purgeAllData(env)
+    const deletedFileKeys = await purgeByPrefix(env, 'file:')
+    await purgeByPrefix(env, 'proj:')
+    for (const keyName of deletedFileKeys) {
+      const target = parseFileKeyTarget(keyName)
+      if (target) cacheTargets.push(target)
+    }
   }
 
   for (const exported of data.projects) {
@@ -484,29 +727,21 @@ async function importAll(
       continue
     }
 
-    // 冲突处理
-    const existing = await env.KV_BINDING.get(projectKey(id))
+    const existing =
+      body.mode === 'replace'
+        ? null
+        : await env.KV_BINDING.get(projectKey(id))
     if (existing && body.mode === 'skip') {
       result.skipped.projects += 1
-      // 计算被跳过的文件数（用于反馈）
       const filesArr = Array.isArray(files) ? files : []
       result.skipped.files += filesArr.length
       continue
     }
 
-    const project: Project = {
-      id,
-      name: name.trim(),
-      createdAt:
-        typeof createdAt === 'number' && createdAt > 0
-          ? createdAt
-          : Date.now(),
-    }
-    await env.KV_BINDING.put(projectKey(id), JSON.stringify(project))
-    result.imported.projects += 1
-
-    // 写入文件
+    // 预校验并整理待写入的文件列表
     const filesArr = Array.isArray(files) ? files : []
+    const validFiles: { filename: string; content: string; size: number }[] = []
+    const nextFileSet = new Set<string>()
     for (const file of filesArr) {
       if (!file || typeof file !== 'object') {
         result.errors.push(`项目 ${id} 含无效文件条目`)
@@ -530,11 +765,49 @@ async function importAll(
           continue
         }
       }
-      await env.KV_BINDING.put(fileKey(id, parsed.full), toStore)
-      result.imported.files += 1
+      const size = utf8ByteLength(toStore)
+      if (size > MAX_FILE_BYTES) {
+        result.errors.push(`项目 ${id} 文件 ${parsed.full} 超过体积上限`)
+        continue
+      }
+      validFiles.push({ filename: parsed.full, content: toStore, size })
+      nextFileSet.add(parsed.full)
     }
+
+    // overwrite 模式：先清理同 ID 项目中不在本次备份里的旧文件，确保覆盖语义一致
+    if (existing && body.mode === 'overwrite') {
+      const prefix = fileKeyPrefix(id)
+      const oldKeys = await listKeysByPrefix(env, prefix)
+      const stale = oldKeys
+        .map((k) => ({ key: k.name, filename: k.name.slice(prefix.length) }))
+        .filter((entry) => entry.filename && !nextFileSet.has(entry.filename))
+      await mapWithConcurrency(stale, KV_CONCURRENCY, async (entry) => {
+        await env.KV_BINDING.delete(entry.key)
+        cacheTargets.push({ projectId: id, filename: entry.filename })
+      })
+    }
+
+    const project: Project = {
+      id,
+      name: name.trim(),
+      createdAt:
+        typeof createdAt === 'number' && createdAt > 0
+          ? createdAt
+          : Date.now(),
+    }
+    await putProject(env, project)
+    result.imported.projects += 1
+
+    await mapWithConcurrency(validFiles, KV_CONCURRENCY, async (file) => {
+      await putFileWithMeta(env, id, file.filename, file.content, {
+        size: file.size,
+      })
+      cacheTargets.push({ projectId: id, filename: file.filename })
+      result.imported.files += 1
+    })
   }
 
+  scheduleCachePurge(ctx, cacheTargets)
   return jsonResponse({ ok: true, result })
 }
 
@@ -544,24 +817,44 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
   const { request, env, params } = ctx
   const segments = getSegments(params.route)
   const method = request.method.toUpperCase()
-  const [resource, idSegment] = segments
+  const [resource, idSegment, filenameSegment] = segments
 
+  // 1. 无需鉴权的认证管理接口
   if (resource === 'auth-status' && segments.length === 1 && method === 'GET') {
     const kvMissing = requireKvBinding(env)
     if (kvMissing) return kvMissing
-    return jsonResponse({ setupRequired: await isAdminSetupRequired(env) })
+    return jsonResponse(await getAuthStatus(request, env))
   }
 
   if (resource === 'setup' && segments.length === 1 && method === 'POST') {
-    let body: { token?: unknown }
+    let body: { token?: unknown; password?: unknown }
     try {
-      body = (await request.json()) as { token?: unknown }
+      body = (await request.json()) as { token?: unknown; password?: unknown }
     } catch {
       return jsonResponse({ error: '请求体不是合法 JSON' }, 400)
     }
-    return setupAdminToken(env, body.token)
+    const rawPassword =
+      body.password !== undefined ? body.password : body.token
+    return setupAdminToken(request, env, rawPassword)
   }
 
+  if (resource === 'login' && segments.length === 1 && method === 'POST') {
+    let body: { password?: unknown; token?: unknown }
+    try {
+      body = (await request.json()) as { password?: unknown; token?: unknown }
+    } catch {
+      return jsonResponse({ error: '请求体不是合法 JSON' }, 400)
+    }
+    const rawPassword =
+      body.password !== undefined ? body.password : body.token
+    return loginAdmin(request, env, rawPassword)
+  }
+
+  if (resource === 'logout' && segments.length === 1 && method === 'POST') {
+    return logoutAdmin(request)
+  }
+
+  // 2. 以下接口均需鉴权（Cookie 或 Bearer）
   const unauthorized = await requireAuth(request, env)
   if (unauthorized) return unauthorized
 
@@ -579,36 +872,41 @@ export const onRequest: PagesFunction<Env> = async (ctx) => {
     } catch {
       return jsonResponse({ error: '请求体不是合法 JSON' }, 400)
     }
-    return changeAdminPassword(env, body.oldPassword, body.newPassword)
+    return changeAdminPassword(request, env, body.oldPassword, body.newPassword)
   }
 
   if (resource === 'projects') {
     if (segments.length === 1 && method === 'GET') {
-      return listProjects(env)
+      return listProjects(ctx)
     }
     if (segments.length === 1 && method === 'POST') {
       return createProject(request, env)
     }
     if (segments.length === 2 && method === 'PUT') {
-      return updateProject(request, env, idSegment)
+      return updateProject(ctx, idSegment)
     }
     if (segments.length === 2 && method === 'DELETE') {
-      return deleteProject(env, idSegment)
+      return deleteProject(ctx, idSegment)
     }
   }
 
-  if (resource === 'files' && segments.length === 2) {
-    if (method === 'GET') return listFiles(env, idSegment)
-    if (method === 'POST') return saveFile(request, env, idSegment)
-    if (method === 'DELETE') return deleteFile(request, env, idSegment)
+  if (resource === 'files') {
+    if (segments.length === 2) {
+      if (method === 'GET') return listFiles(env, idSegment)
+      if (method === 'POST') return saveFile(ctx, idSegment)
+      if (method === 'DELETE') return deleteFile(ctx, idSegment)
+    }
+    if (segments.length === 3 && method === 'GET') {
+      return getFile(env, idSegment, filenameSegment)
+    }
   }
 
   if (resource === 'export' && segments.length === 1 && method === 'GET') {
-    return exportAll(env)
+    return exportAll(ctx)
   }
 
   if (resource === 'import' && segments.length === 1 && method === 'POST') {
-    return importAll(request, env)
+    return importAll(ctx)
   }
 
   return jsonResponse({ error: 'Not Found' }, 404)

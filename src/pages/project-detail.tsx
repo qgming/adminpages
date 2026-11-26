@@ -1,19 +1,19 @@
-// 项目详情页：文件列表 + 新建/编辑器
-import { useCallback, useEffect, useState } from 'react'
+// 项目详情页：项目信息 + 新建/编辑器 + 文件列表（带搜索与类型筛选）
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { ArrowLeft, Files, RefreshCw } from 'lucide-react'
-import type { FileItem, Project } from '@/types'
+import { ArrowLeft, Files, RefreshCw, Search, X } from 'lucide-react'
+import type { FileExt, FileItem, Project, SaveFileRequest } from '@/types'
 import {
   listFiles,
+  getFileContent,
   saveFile,
   deleteFile,
-  fetchPublicFile,
-  getToken,
-  getAuthStatus,
   UnauthorizedError,
 } from '@/api'
+import { useAuth } from '@/components/auth-context'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
 import {
   Card,
   CardAction,
@@ -22,37 +22,60 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card'
-import { TokenPrompt } from '@/components/token-prompt'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import { AdminShell } from '@/components/admin-shell'
 import { FileList } from '@/components/file-list'
 import { FileEditor } from '@/components/file-editor'
 import { ProjectInfoCard } from '@/components/project-info-card'
-import { Toaster } from '@/components/ui/sonner'
 import { toast } from 'sonner'
+
+type TypeFilter = 'all' | FileExt
+
+const FILTER_OPTIONS: { value: TypeFilter; label: string }[] = [
+  { value: 'all', label: '全部' },
+  { value: 'json', label: 'JSON' },
+  { value: 'md', label: 'MD' },
+  { value: 'html', label: 'HTML' },
+]
+
+function extOf(filename: string): string {
+  const i = filename.lastIndexOf('.')
+  return i >= 0 ? filename.slice(i + 1).toLowerCase() : ''
+}
+
+type PendingAction =
+  | { kind: 'back' }
+  | { kind: 'cancel-edit' }
+  | { kind: 'edit'; item: FileItem }
 
 export function ProjectDetailPage() {
   const { projectId = '' } = useParams<{ projectId: string }>()
   const navigate = useNavigate()
+  const { checked, authenticated, handleUnauthorized } = useAuth()
 
   const [project, setProject] = useState<Project | null>(null)
   const [items, setItems] = useState<FileItem[]>([])
-  const [loading, setLoading] = useState(() => !!getToken())
+  const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [tokenOpen, setTokenOpen] = useState(() => !getToken())
-  const [setupRequired, setSetupRequired] = useState(false)
-  const [authError, setAuthError] = useState<string | null>(null)
+  const [loadingFilename, setLoadingFilename] = useState<string | null>(null)
   const [editing, setEditing] = useState<{
     item: FileItem
     content: string
   } | null>(null)
-
-  const handleUnauthorized = useCallback((setup = false) => {
-    const msg = setup ? '请先设置管理员密码' : 'Token 无效或已过期，请重新输入'
-    setSetupRequired(setup)
-    setAuthError(msg)
-    setTokenOpen(true)
-    toast.error(msg)
-  }, [])
+  const [editorResetSeed, setEditorResetSeed] = useState(0)
+  const [editorDirty, setEditorDirty] = useState(false)
+  const [pendingAction, setPendingAction] = useState<PendingAction | null>(null)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [typeFilter, setTypeFilter] = useState<TypeFilter>('all')
 
   const loadList = useCallback(async () => {
     if (!projectId) return
@@ -73,27 +96,39 @@ export function ProjectDetailPage() {
   }, [handleUnauthorized, projectId])
 
   useEffect(() => {
-    if (getToken()) {
-      const timer = window.setTimeout(() => {
-        void loadList()
-      }, 0)
-      return () => window.clearTimeout(timer)
-    }
-    void getAuthStatus()
-      .then(({ setupRequired }) => {
-        setSetupRequired(setupRequired)
-        setTokenOpen(true)
-      })
-      .catch(() => setTokenOpen(true))
-  }, [loadList])
+    if (!checked || !authenticated) return
+    const timer = window.setTimeout(() => {
+      void loadList()
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [checked, authenticated, loadList])
 
-  const handleSave = async (req: { filename: string; content: string }) => {
+  const filteredItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    return items.filter((item) => {
+      if (typeFilter !== 'all' && extOf(item.filename) !== typeFilter) {
+        return false
+      }
+      if (q && !item.filename.toLowerCase().includes(q)) {
+        return false
+      }
+      return true
+    })
+  }, [items, searchQuery, typeFilter])
+
+  const handleSave = async (req: SaveFileRequest) => {
     if (!projectId) return
     setSaving(true)
     try {
       await saveFile(projectId, req)
-      toast.success(`已保存 /${projectId}/${req.filename}`)
+      const renamedNote =
+        req.renameFrom && req.renameFrom !== req.filename
+          ? `（原 ${req.renameFrom}）`
+          : ''
+      toast.success(`已保存 /${projectId}/${req.filename}${renamedNote}`)
       setEditing(null)
+      setEditorDirty(false)
+      setEditorResetSeed((n) => n + 1)
       await loadList()
     } catch (e) {
       if (e instanceof UnauthorizedError) {
@@ -113,6 +148,7 @@ export function ProjectDetailPage() {
       toast.success(`已删除 /${projectId}/${item.filename}`)
       if (editing && editing.item.filename === item.filename) {
         setEditing(null)
+        setEditorDirty(false)
       }
       await loadList()
     } catch (e) {
@@ -124,16 +160,75 @@ export function ProjectDetailPage() {
     }
   }
 
-  // 编辑：从公开 URL 抓取最新内容
-  const handleEdit = async (item: FileItem) => {
-    try {
-      const content = await fetchPublicFile(projectId, item.filename)
-      setEditing({ item, content })
-      window.scrollTo({ top: 0, behavior: 'smooth' })
-    } catch (e) {
-      toast.error(`读取内容失败: ${(e as Error).message}`)
+  // 编辑：走鉴权接口读取最新内容，绕开公开缓存
+  const loadForEdit = useCallback(
+    async (item: FileItem) => {
+      if (!projectId || loadingFilename !== null) return
+      setLoadingFilename(item.filename)
+      try {
+        const detail = await getFileContent(projectId, item.filename)
+        setEditing({
+          item: {
+            filename: detail.filename,
+            size: detail.size ?? item.size,
+            updatedAt: detail.updatedAt ?? item.updatedAt,
+          },
+          content: detail.content,
+        })
+        setEditorDirty(false)
+        window.scrollTo({ top: 0, behavior: 'smooth' })
+      } catch (e) {
+        if (e instanceof UnauthorizedError) {
+          handleUnauthorized(e.setupRequired)
+        } else {
+          toast.error(`读取内容失败: ${(e as Error).message}`)
+        }
+      } finally {
+        setLoadingFilename(null)
+      }
+    },
+    [handleUnauthorized, loadingFilename, projectId],
+  )
+
+  const handleEditRequest = (item: FileItem) => {
+    if (editorDirty) {
+      setPendingAction({ kind: 'edit', item })
+      return
+    }
+    void loadForEdit(item)
+  }
+
+  const handleBackClick = () => {
+    if (editorDirty) {
+      setPendingAction({ kind: 'back' })
+      return
+    }
+    navigate('/admin')
+  }
+
+  const handleCancelEdit = () => {
+    if (editorDirty) {
+      setPendingAction({ kind: 'cancel-edit' })
+      return
+    }
+    setEditing(null)
+  }
+
+  const handleConfirmDiscard = () => {
+    const action = pendingAction
+    setPendingAction(null)
+    setEditorDirty(false)
+    if (!action) return
+    if (action.kind === 'back') {
+      navigate('/admin')
+    } else if (action.kind === 'cancel-edit') {
+      setEditing(null)
+    } else if (action.kind === 'edit') {
+      void loadForEdit(action.item)
     }
   }
+
+  const isFiltered = searchQuery.trim().length > 0 || typeFilter !== 'all'
 
   return (
     <AdminShell>
@@ -144,7 +239,7 @@ export function ProjectDetailPage() {
             <Button
               variant="outline"
               size="icon"
-              onClick={() => navigate('/admin')}
+              onClick={handleBackClick}
               title="返回项目列表"
               aria-label="返回项目列表"
             >
@@ -164,8 +259,10 @@ export function ProjectDetailPage() {
           <FileEditor
             editing={editing}
             saving={saving}
+            resetSeed={editorResetSeed}
             onSave={handleSave}
-            onCancel={() => setEditing(null)}
+            onCancel={handleCancelEdit}
+            onDirtyChange={setEditorDirty}
           />
 
           <Card>
@@ -173,19 +270,24 @@ export function ProjectDetailPage() {
               <CardTitle className="flex items-center gap-2">
                 <Files className="h-5 w-5 text-primary" />
                 {project ? `${project.name} 的文件` : '文件列表'}
-                <Badge variant="secondary" aria-label={`文件数量 ${items.length}`}>
-                  {items.length}
+                <Badge
+                  variant="secondary"
+                  aria-label={`文件数量 ${filteredItems.length}`}
+                >
+                  {isFiltered
+                    ? `${filteredItems.length} / ${items.length}`
+                    : items.length}
                 </Badge>
               </CardTitle>
               <CardDescription>
-                点击公开 URL 可直接预览，点编辑按钮可修改内容。
+                点击公开 URL 可直接预览，点复制按钮可一键复制完整地址，点编辑按钮可修改内容。
               </CardDescription>
               <CardAction>
                 <Button
                   variant="outline"
                   size="icon"
                   onClick={loadList}
-                  disabled={loading}
+                  disabled={loading || !authenticated}
                   title="刷新"
                   aria-label="刷新文件列表"
                 >
@@ -195,12 +297,62 @@ export function ProjectDetailPage() {
                 </Button>
               </CardAction>
             </CardHeader>
-            <CardContent>
+            <CardContent className="space-y-4">
+              {items.length > 0 && (
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="relative flex-1 sm:max-w-xs">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="按文件名搜索…"
+                      aria-label="搜索文件"
+                      className="pl-9 pr-8"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery('')}
+                        aria-label="清空搜索"
+                        className="absolute inset-y-0 right-0 flex items-center px-2.5 text-muted-foreground hover:text-foreground"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <div
+                    className="flex flex-wrap gap-1.5"
+                    role="group"
+                    aria-label="按文件类型筛选"
+                  >
+                    {FILTER_OPTIONS.map((opt) => (
+                      <Button
+                        key={opt.value}
+                        type="button"
+                        size="sm"
+                        variant={
+                          typeFilter === opt.value ? 'default' : 'outline'
+                        }
+                        onClick={() => setTypeFilter(opt.value)}
+                      >
+                        {opt.label}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <FileList
                 projectId={projectId}
-                items={items}
-                loading={loading}
-                onEdit={handleEdit}
+                items={filteredItems}
+                loading={!checked || loading}
+                emptyText={
+                  isFiltered
+                    ? '没有匹配当前搜索或筛选条件的文件。'
+                    : '还没有文件，使用上方表单创建第一个吧。'
+                }
+                loadingFilename={loadingFilename}
+                onEdit={handleEditRequest}
                 onDelete={handleDelete}
               />
             </CardContent>
@@ -208,15 +360,30 @@ export function ProjectDetailPage() {
         </div>
       </div>
 
-      <TokenPrompt
-        open={tokenOpen}
-        onOpenChange={setTokenOpen}
-        onConfirm={loadList}
-        setupRequired={setupRequired}
-        errorMessage={authError}
-        onErrorDismiss={() => setAuthError(null)}
-      />
-      <Toaster richColors position="top-right" />
+      <AlertDialog
+        open={pendingAction !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingAction(null)
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>放弃未保存的修改？</AlertDialogTitle>
+            <AlertDialogDescription>
+              当前编辑器中有尚未保存的内容，继续操作将会丢失这些修改。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>继续编辑</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleConfirmDiscard}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              放弃修改
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </AdminShell>
   )
 }

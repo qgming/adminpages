@@ -1,7 +1,6 @@
-// Token 输入弹窗：首次访问 /admin 或鉴权失败时弹出
-// 鉴权失败场景下展示醒目的错误条，便于用户区分「首次输入」与「输错重输」
+// 管理员鉴权弹窗：支持首次设置管理员密码（含确认密码）与密码登录（弹窗内直接校验）
 import { useState } from 'react'
-import { KeyRound, AlertCircle } from 'lucide-react'
+import { KeyRound, AlertCircle, Eye, EyeOff, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -13,7 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { setToken, setupAdminToken } from '@/api'
+import { loginAdmin, setupAdminToken } from '@/api'
 
 interface Props {
   open: boolean
@@ -34,46 +33,94 @@ export function TokenPrompt({
   errorMessage,
   onErrorDismiss,
 }: Props) {
-  const [value, setValue] = useState('')
+  const [password, setPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
+  const [showConfirm, setShowConfirm] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [localError, setLocalError] = useState<string | null>(null)
 
-  const handleConfirm = async () => {
-    const trimmed = value.trim()
-    if (!trimmed) return
+  const resetForm = () => {
+    setPassword('')
+    setConfirmPassword('')
+    setShowPassword(false)
+    setShowConfirm(false)
+    setLocalError(null)
+  }
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      resetForm()
+      onErrorDismiss?.()
+    }
+    onOpenChange(nextOpen)
+  }
+
+  const handlePasswordChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setPassword(e.target.value)
+    setLocalError(null)
+    if (errorMessage) onErrorDismiss?.()
+  }
+
+  const handleConfirmChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setConfirmPassword(e.target.value)
+    setLocalError(null)
+    if (errorMessage) onErrorDismiss?.()
+  }
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (submitting) return
+
+    if (password.length === 0 || password.trim().length === 0) {
+      setLocalError('请输入管理员密码')
+      return
+    }
+
+    if (setupRequired) {
+      if (password.length < 8) {
+        setLocalError('管理员密码长度至少为 8 位')
+        return
+      }
+      if (password !== confirmPassword) {
+        setLocalError('两次输入的密码不一致')
+        return
+      }
+    }
+
     setSubmitting(true)
+    setLocalError(null)
     try {
       if (setupRequired) {
-        await setupAdminToken(trimmed)
+        await setupAdminToken(password)
+      } else {
+        await loginAdmin(password)
       }
-      setToken(trimmed)
-      setValue('')
-      setLocalError(null)
+      resetForm()
       onErrorDismiss?.()
       onOpenChange(false)
       onConfirm()
-    } catch (e) {
-      setLocalError((e as Error).message)
+    } catch (err) {
+      setLocalError((err as Error).message)
     } finally {
       setSubmitting(false)
     }
   }
 
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    setValue(e.target.value)
-    // 用户开始重新输入即视为承认错误，清除上次错误提示
-    setLocalError(null)
-    if (errorMessage) onErrorDismiss?.()
-  }
-
   const visibleError = localError ?? errorMessage
-  const title = setupRequired ? '设置管理员密码' : '需要管理员 Token'
+  const title = setupRequired ? '设置管理员密码' : '管理员登录'
   const description = setupRequired
-    ? '首次部署后需要设置管理员密码，密码会哈希后保存到 KV。'
-    : '登录态会保存在本地浏览器，7 天后自动过期。'
+    ? '首次部署后需要设置管理员密码（至少 8 位），密码会哈希后保存到 KV，设置成功后自动登录。'
+    : '请输入管理员密码以访问后台，登录态通过 HttpOnly Cookie 安全保持。'
+
+  const canSubmit =
+    !submitting &&
+    password.length > 0 &&
+    password.trim().length > 0 &&
+    (!setupRequired || confirmPassword.length > 0)
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -93,32 +140,83 @@ export function TokenPrompt({
           </div>
         )}
 
-        <div className="space-y-2">
-          <Label htmlFor="admin-token">
-            {setupRequired ? '管理员密码' : 'ADMIN_TOKEN'}
-          </Label>
-          <Input
-            id="admin-token"
-            type="password"
-            placeholder={setupRequired ? '至少 8 位' : '输入管理员密码'}
-            value={value}
-            onChange={handleChange}
-            onKeyDown={(e) => e.key === 'Enter' && void handleConfirm()}
-            aria-invalid={!!visibleError}
-            autoFocus
-          />
-        </div>
-        <DialogFooter>
-          <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            取消
-          </Button>
-          <Button
-            onClick={handleConfirm}
-            disabled={!value.trim() || submitting}
-          >
-            {submitting ? '处理中…' : '确定'}
-          </Button>
-        </DialogFooter>
+        <form className="space-y-4" onSubmit={handleSubmit}>
+          <div className="space-y-2">
+            <Label htmlFor="admin-password">管理员密码</Label>
+            <div className="relative">
+              <Input
+                id="admin-password"
+                type={showPassword ? 'text' : 'password'}
+                placeholder={setupRequired ? '至少 8 位字符' : '输入管理员密码'}
+                value={password}
+                onChange={handlePasswordChange}
+                aria-invalid={!!visibleError}
+                autoComplete={setupRequired ? 'new-password' : 'current-password'}
+                className="pr-10"
+                autoFocus
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((v) => !v)}
+                tabIndex={-1}
+                aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                className="absolute inset-y-0 right-0 flex items-center px-3 text-muted-foreground hover:text-foreground"
+              >
+                {showPassword ? (
+                  <EyeOff className="h-4 w-4" />
+                ) : (
+                  <Eye className="h-4 w-4" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {setupRequired && (
+            <div className="space-y-2">
+              <Label htmlFor="admin-password-confirm">确认管理员密码</Label>
+              <div className="relative">
+                <Input
+                  id="admin-password-confirm"
+                  type={showConfirm ? 'text' : 'password'}
+                  placeholder="再次输入管理员密码"
+                  value={confirmPassword}
+                  onChange={handleConfirmChange}
+                  aria-invalid={!!visibleError}
+                  autoComplete="new-password"
+                  className="pr-10"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirm((v) => !v)}
+                  tabIndex={-1}
+                  aria-label={showConfirm ? '隐藏密码' : '显示密码'}
+                  className="absolute inset-y-0 right-0 flex items-center px-3 text-muted-foreground hover:text-foreground"
+                >
+                  {showConfirm ? (
+                    <EyeOff className="h-4 w-4" />
+                  ) : (
+                    <Eye className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => handleOpenChange(false)}
+              disabled={submitting}
+            >
+              取消
+            </Button>
+            <Button type="submit" disabled={!canSubmit}>
+              {submitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              {submitting ? '验证中…' : setupRequired ? '设置并登录' : '登录'}
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   )

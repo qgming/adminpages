@@ -6,33 +6,20 @@ import {
   listProjects,
   createProject,
   deleteProject,
-  getToken,
-  getAuthStatus,
   UnauthorizedError,
 } from '@/api'
+import { useAuth } from '@/components/auth-context'
 import { Button } from '@/components/ui/button'
-import { TokenPrompt } from '@/components/token-prompt'
 import { AdminShell } from '@/components/admin-shell'
 import { ProjectList } from '@/components/project-list'
 import { ProjectCreator } from '@/components/project-creator'
-import { Toaster } from '@/components/ui/sonner'
 import { toast } from 'sonner'
 
 export function ProjectListPage() {
+  const { checked, authenticated, handleUnauthorized } = useAuth()
   const [projects, setProjects] = useState<Project[]>([])
-  const [loading, setLoading] = useState(() => !!getToken())
+  const [loading, setLoading] = useState(false)
   const [creating, setCreating] = useState(false)
-  const [tokenOpen, setTokenOpen] = useState(() => !getToken())
-  const [setupRequired, setSetupRequired] = useState(false)
-  const [authError, setAuthError] = useState<string | null>(null)
-
-  const handleUnauthorized = useCallback((setup = false) => {
-    const msg = setup ? '请先设置管理员密码' : 'Token 无效或已过期，请重新输入'
-    setSetupRequired(setup)
-    setAuthError(msg)
-    setTokenOpen(true)
-    toast.error(msg)
-  }, [])
 
   const loadList = useCallback(async () => {
     setLoading(true)
@@ -51,19 +38,12 @@ export function ProjectListPage() {
   }, [handleUnauthorized])
 
   useEffect(() => {
-    if (getToken()) {
-      const timer = window.setTimeout(() => {
-        void loadList()
-      }, 0)
-      return () => window.clearTimeout(timer)
-    }
-    void getAuthStatus()
-      .then(({ setupRequired }) => {
-        setSetupRequired(setupRequired)
-        setTokenOpen(true)
-      })
-      .catch(() => setTokenOpen(true))
-  }, [loadList])
+    if (!checked || !authenticated) return
+    const timer = window.setTimeout(() => {
+      void loadList()
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [checked, authenticated, loadList])
 
   const handleCreate = async (req: { id: string; name: string }) => {
     setCreating(true)
@@ -111,7 +91,7 @@ export function ProjectListPage() {
                 variant="outline"
                 size="icon"
                 onClick={loadList}
-                disabled={loading}
+                disabled={loading || !authenticated}
                 title="刷新"
                 aria-label="刷新项目列表"
               >
@@ -125,21 +105,11 @@ export function ProjectListPage() {
 
           <ProjectList
             projects={projects}
-            loading={loading}
+            loading={!checked || loading}
             onDelete={handleDelete}
           />
         </div>
       </div>
-
-      <TokenPrompt
-        open={tokenOpen}
-        onOpenChange={setTokenOpen}
-        onConfirm={loadList}
-        setupRequired={setupRequired}
-        errorMessage={authError}
-        onErrorDismiss={() => setAuthError(null)}
-      />
-      <Toaster richColors position="top-right" />
     </AdminShell>
   )
 }
